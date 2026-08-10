@@ -113,7 +113,10 @@ class SubscriptionsCog(discord.Cog):
         if not rows:
             await ctx.followup.send("No active subscribers found.", ephemeral=True)
             return
-        lines = [f"• <@{r['Discord ID']}> — {r['Grupa']}" for r in rows[:50]]
+        lines = [
+            f"• <@{r['Discord ID']}> — {r['Group']}" + (f" *({r['Tag']})*" if r.get("Tag") else "")
+            for r in rows[:50]
+        ]
         title = f"**Active subscribers{f' — {group}' if group else ''} ({len(rows)}):**\n"
         await ctx.followup.send(title + "\n".join(lines), ephemeral=True)
 
