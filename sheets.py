@@ -12,7 +12,7 @@ _SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 _CREDENTIALS_PATH = os.getenv("GOOGLE_CREDENTIALS_PATH", "google-credentials.json")
 _SPREADSHEET_ID = os.getenv("SUB_SPREADSHEET_ID", "")
 
-_HEADERS = ["Discord ID", "Discord Name", "Group", "Date Added", "Added By", "Status", "Tag"]
+_HEADERS = ["Discord ID", "Discord Name", "Group", "Date Added", "Added By", "Tag"]
 
 _client = None
 
@@ -38,7 +38,7 @@ def _get_worksheet():
 def _add_subscriber_sync(discord_id: str, discord_name: str, group: str, added_by: str):
     ws = _get_worksheet()
     now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
-    ws.append_row([discord_id, discord_name, group, now, added_by, "Active", ""])
+    ws.append_row([discord_id, discord_name, group, now, added_by, ""])
 
 
 def _find_row_by_discord_id(ws, discord_id: str) -> int | None:
@@ -54,7 +54,7 @@ def _remove_subscriber_sync(discord_id: str) -> bool:
     row = _find_row_by_discord_id(ws, discord_id)
     if row is None:
         return False
-    ws.update_cell(row, 6, "Removed")
+    ws.delete_rows(row)
     return True
 
 
@@ -62,9 +62,7 @@ def _list_subscribers_sync(group: str | None = None) -> list[dict]:
     ws = _get_worksheet()
     records = ws.get_all_records()
     if group:
-        records = [r for r in records if r.get("Group") == group and r.get("Status") == "Active"]
-    else:
-        records = [r for r in records if r.get("Status") == "Active"]
+        records = [r for r in records if r.get("Group") == group]
     return records
 
 

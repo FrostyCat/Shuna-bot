@@ -81,7 +81,7 @@ class SubscriptionsCog(discord.Cog):
             return
         await ctx.followup.send(f"✅ Added {user.mention} to **{group}**.", ephemeral=True)
 
-    @sub.command(name="remove", description="Mark a subscriber as removed in the sheet")
+    @sub.command(name="remove", description="Remove a subscriber's row from the sheet")
     async def sub_remove(
         self,
         ctx: discord.ApplicationContext,
@@ -96,7 +96,7 @@ class SubscriptionsCog(discord.Cog):
         if not found:
             await ctx.followup.send(f"❌ {user.mention} was not found in the sheet.", ephemeral=True)
             return
-        await ctx.followup.send(f"✅ Marked {user.mention} as removed.", ephemeral=True)
+        await ctx.followup.send(f"✅ Removed {user.mention} from the sheet.", ephemeral=True)
 
     @sub.command(name="list", description="List active subscribers, optionally filtered by group")
     async def sub_list(
