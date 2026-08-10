@@ -44,6 +44,7 @@ COGS = [
     "cogs.clans",
     "cogs.status",
     "cogs.setup_server",
+    "cogs.subscriptions",
 ]
 
 

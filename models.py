@@ -191,6 +191,18 @@ class LegendDayRolePanel(Base):
     )
 
 
+class SubscriptionGroup(Base):
+    __tablename__ = "subscription_groups"
+
+    id = Column(Integer, primary_key=True)
+    guild_id = Column(String, nullable=False)
+    name = Column(String, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("guild_id", "name", name="uq_subscription_group"),
+    )
+
+
 class CwlParticipantClan(Base):
     __tablename__ = "cwl_participant_clans"
 

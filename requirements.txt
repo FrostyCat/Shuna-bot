@@ -13,3 +13,5 @@ openpyxl
 psutil
 gunicorn
 Flask
+gspread
+google-auth
