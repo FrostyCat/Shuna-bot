@@ -23,6 +23,27 @@ def is_legend_i(league_tier: str | None) -> bool:
     return league_tier in LEGEND_I_TIERS
 
 
+LEGEND_TIERS = LEGEND_I_TIERS + ("Legend II", "Legend League II", "Legend III", "Legend League III")
+
+
+def is_legend(league_tier: str | None) -> bool:
+    """Any Legend League tier (I, II or III)."""
+    return league_tier in LEGEND_TIERS
+
+
+# Battle types stored from the battlelog: Legend League I fights are "legend",
+# Legend League II/III fights are "ranked". Army stats use "legend" only.
+STORED_BATTLE_TYPES = ("legend", "ranked")
+
+
+def load_own_player_tags(session) -> set[str]:
+    """Tags of players the bot's users care about: linked to Discord or in a clan added on a server."""
+    from models import ClanMember
+    linked = session.query(Player.tag).filter(Player.discord_user_id.isnot(None)).all()
+    in_clans = session.query(ClanMember.player_tag).distinct().all()
+    return {t for (t,) in linked} | {t for (t,) in in_clans}
+
+
 # Legend day resets at 05:00 UTC all year (7:00 Warsaw in summer, 6:00 in winter).
 LEGEND_RESET_UTC = dt_time(hour=5, minute=0, tzinfo=UTC)
 
@@ -88,7 +109,8 @@ async def fetch_player_attacks(session, player):
     def _insert_all():
         count = 0
         for b in battles:
-            if b.get("battleType") != "legend":
+            battle_type = b.get("battleType")
+            if battle_type not in STORED_BATTLE_TYPES:
                 continue
             if not b.get("opponentPlayerTag"):
                 continue
@@ -108,6 +130,7 @@ async def fetch_player_attacks(session, player):
                 is_attack=is_attack,
                 created_at=created_at,
                 army_share_code=b.get("armyShareCode"),
+                battle_type=battle_type,
             ).on_conflict_do_nothing(
                 index_elements=["player_id", "defender", "stars", "destruction", "is_attack"]
             )
@@ -243,7 +266,8 @@ async def add_player_to_db(tag: str, session, commit=True, fetch_attacks=True):
     return {"success": True, "name": name, "tag": tag_api, "added_attacks": added, "is_new": is_new}
 
 
-async def refresh_one_player(tag: str, sem: asyncio.Semaphore, sleep: float = 0.1):
+async def refresh_one_player(tag: str, sem: asyncio.Semaphore, sleep: float = 0.1,
+                             own_tags: set[str] | frozenset = frozenset()):
     async with sem:
         session = Session()
         try:
@@ -260,7 +284,9 @@ async def refresh_one_player(tag: str, sem: asyncio.Semaphore, sleep: float = 0.
                 player.th_level = data[4]
             if len(data) > 5:
                 player.league_tier = data[5]
-            if is_legend_i(player.league_tier):
+            # Legend I: everyone (army stats). Legend II/III: only our own players, to keep
+            # API load and table growth small (~50k L2/L3 players vs a few hundred of ours).
+            if is_legend_i(player.league_tier) or (is_legend(player.league_tier) and tag in own_tags):
                 await fetch_player_attacks(session, player)
             await asyncio.to_thread(session.commit)
         except Exception as e:
@@ -276,14 +302,15 @@ async def refresh_all_players(concurrency: int = 10, sleep: float = 0.1):
     try:
         players = await asyncio.to_thread(session.query(Player).all)
         tags = [p.tag for p in players]
+        own_tags = await asyncio.to_thread(load_own_player_tags, session)
     finally:
         await asyncio.to_thread(session.close)
 
     sem = asyncio.Semaphore(concurrency)
-    print(f"[refresh_players] starting {len(tags)} players")
+    print(f"[refresh_players] starting {len(tags)} players ({len(own_tags)} own)")
     import time
     t0 = time.monotonic()
-    await asyncio.gather(*[refresh_one_player(tag, sem, sleep) for tag in tags])
+    await asyncio.gather(*[refresh_one_player(tag, sem, sleep, own_tags) for tag in tags])
     print(f"[refresh_players] done in {time.monotonic() - t0:.1f}s")
 
 

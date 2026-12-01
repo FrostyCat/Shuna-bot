@@ -7,6 +7,8 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse, parse_qs
 
+from sqlalchemy import or_
+
 from db import Session
 from models import Attack
 
@@ -479,7 +481,11 @@ class ArmyCog(discord.Cog):
             try:
                 rows = (
                     session.query(Attack.army_share_code, Attack.stars, Attack.trophies, Attack.is_attack)
-                    .filter(Attack.army_share_code.isnot(None), Attack.created_at >= cutoff)
+                    .filter(
+                        Attack.army_share_code.isnot(None),
+                        Attack.created_at >= cutoff,
+                        or_(Attack.battle_type.is_(None), Attack.battle_type == "legend"),
+                    )
                     .all()
                 )
             finally:

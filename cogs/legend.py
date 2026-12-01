@@ -9,7 +9,7 @@ from sqlalchemy import case, func
 from coc_api import get_clan, get_clan_members, get_player, get_player_profile
 from db import Session
 from models import Attack, Clan, GuildClan, LegendDayRolePanel, Player
-from helpers import WARSAW, add_player_to_db, fetch_player_attacks, is_legend_i, legend_day_start
+from helpers import WARSAW, add_player_to_db, fetch_player_attacks, is_legend, legend_day_start
 from utils.legend_card import LegendCardData, LegendCardRow, render_legend_card
 
 def player_profile_url(tag: str) -> str:
@@ -71,7 +71,7 @@ async def render_legend_day_for_tag(
         return embed, None, None, None
 
     player_data = await get_player(player.tag)
-    if not player_data or not is_legend_i(player_data[5]):
+    if not player_data or not is_legend(player_data[5]):
         session.close()
         return None, None, None, "❌ This player is not currently in Legend League."
     season_trophies = player_data[2]
@@ -684,7 +684,7 @@ def _legend_day_role_rows(discord_ids: list[str], start, end):
                 unlinked_ids.add(du.discord_id)
                 continue
             for player in du.players:
-                if is_legend_i(player.league_tier):
+                if is_legend(player.league_tier):
                     legend_players.append(player)
 
         player_ids = [p.id for p in legend_players]
@@ -833,7 +833,7 @@ class LegendCog(discord.Cog):
         start, end = get_day_window(0)
         rows = []
         for player in discord_user.players:
-            if not is_legend_i(player.league_tier):
+            if not is_legend(player.league_tier):
                 continue
             attacks = session.query(Attack).filter(
                 Attack.player_id == player.id,
@@ -855,7 +855,7 @@ class LegendCog(discord.Cog):
 
         session.close()
         if not rows:
-            await ctx.followup.send(f"❌ {target.mention} has no accounts in Legend League 1.")
+            await ctx.followup.send(f"❌ {target.mention} has no accounts in Legend League (I–III).")
             return
         embeds = build_legend_table_embeds(f"📊 Legend Day — {target.display_name}", rows)
         await ctx.followup.send(embeds=embeds)
@@ -955,7 +955,7 @@ class LegendCog(discord.Cog):
             else:
                 embeds = [discord.Embed(
                     title=f"📊 Legend Day — {role.name}",
-                    description="No Legend League I accounts with attacks yet today.",
+                    description="No Legend League accounts with attacks yet today.",
                     color=0x8B4513,
                 )]
 
@@ -1021,7 +1021,7 @@ class LegendCog(discord.Cog):
             if is_first_day(player):
                 first_day_players.append(player.name)
                 continue
-            if not is_legend_i(player.league_tier):
+            if not is_legend(player.league_tier):
                 continue
             attacks = session.query(Attack).filter(
                 Attack.player_id == player.id,

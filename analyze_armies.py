@@ -26,6 +26,8 @@ except ImportError:
     print("Missing dependencies. Run: pip install numpy scikit-learn")
     sys.exit(1)
 
+from sqlalchemy import or_
+
 from db import Session
 from models import Attack
 from cogs.army import (
@@ -148,7 +150,12 @@ def main():
 
     print("Loading army data from database...")
     session = Session()
-    query = session.query(Attack).filter(Attack.army_share_code.isnot(None), Attack.is_attack == True)
+    # Legend League I battles only (NULL = stored before battle_type existed, all legend)
+    query = session.query(Attack).filter(
+        Attack.army_share_code.isnot(None),
+        Attack.is_attack == True,
+        or_(Attack.battle_type.is_(None), Attack.battle_type == "legend"),
+    )
     if args.days is not None:
         since = datetime.now(UTC) - timedelta(days=args.days)
         query = query.filter(Attack.created_at >= since)

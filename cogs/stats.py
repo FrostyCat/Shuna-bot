@@ -4,6 +4,7 @@ from io import BytesIO
 
 import discord
 from discord.ext import tasks
+from sqlalchemy import or_
 
 try:
     import matplotlib
@@ -114,6 +115,8 @@ async def _collect_stats(top200_tags: set[str], start: datetime, end: datetime):
                     Attack.army_share_code.isnot(None),
                     Attack.created_at >= start,
                     Attack.created_at < end,
+                    # Legend League I only; NULL = rows stored before battle_type existed (all legend)
+                    or_(Attack.battle_type.is_(None), Attack.battle_type == "legend"),
                 )
                 .all()
             )

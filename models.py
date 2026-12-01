@@ -44,6 +44,8 @@ class Attack(Base):
     trophies = Column(Integer)
     is_attack = Column(Boolean)
     army_share_code = Column(String, nullable=True)
+    # "legend" (Legend League I) or "ranked" (Legend League II/III); NULL = legend (rows before 2026-12-01)
+    battle_type = Column(String, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(UTC))
     player = relationship("Player", back_populates="attacks")
 
