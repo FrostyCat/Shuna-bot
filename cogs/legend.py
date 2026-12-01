@@ -1,4 +1,5 @@
 import asyncio
+import traceback
 from datetime import UTC, datetime, timedelta
 
 import discord
@@ -9,12 +10,40 @@ from coc_api import get_clan, get_clan_members, get_player, get_player_profile
 from db import Session
 from models import Attack, Clan, GuildClan, LegendDayRolePanel, Player
 from helpers import WARSAW, add_player_to_db, fetch_player_attacks, is_legend_i, legend_day_start
+from utils.legend_card import LegendCardData, LegendCardRow, render_legend_card
 
 def player_profile_url(tag: str) -> str:
     return f"https://link.clashofclans.com/en?action=OpenPlayerProfile&tag={tag.replace('#', '%23')}"
 
 
-async def render_legend_day_for_tag(tag: str) -> tuple[discord.Embed, "LegendView | None", str | None]:
+def _send_file_kwargs(file: "discord.File | None") -> dict:
+    """kwargs for a new message: only pass `file` when there is one (py-cord rejects file=None)."""
+    return {"file": file} if file is not None else {}
+
+
+async def _report_view_error(interaction: discord.Interaction, error: Exception) -> None:
+    """Ephemeral error for a button/select handler, whether or not it already deferred."""
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(f"❌ Error: {error}", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"❌ Error: {error}", ephemeral=True)
+    except Exception:
+        traceback.print_exc()
+
+
+def _edit_file_kwargs(file: "discord.File | None") -> dict:
+    """kwargs for editing a message: replace (or drop) the previous card image instead of stacking it."""
+    kwargs = {"attachments": []}
+    if file is not None:
+        kwargs["file"] = file
+    return kwargs
+
+
+async def render_legend_day_for_tag(
+    tag: str,
+) -> tuple["discord.Embed | None", "discord.File | None", "LegendView | None", str | None]:
+    """Returns (embed, card_file, view, error)."""
     session = Session()
 
     tag = tag.upper().replace("O", "0")
@@ -26,7 +55,7 @@ async def render_legend_day_for_tag(tag: str) -> tuple[discord.Embed, "LegendVie
         result = await add_player_to_db(tag, session)
         if not result["success"]:
             session.close()
-            return None, None, "❌ " + result["error"]
+            return None, None, None, "❌ " + result["error"]
         player = session.query(Player).filter_by(tag=result["tag"]).first()
 
     try:
@@ -39,19 +68,21 @@ async def render_legend_day_for_tag(tag: str) -> tuple[discord.Embed, "LegendVie
     if is_first_day(player):
         embed = build_first_day_embed(player)
         session.close()
-        return embed, None, None
+        return embed, None, None, None
 
     player_data = await get_player(player.tag)
     if not player_data or not is_legend_i(player_data[5]):
         session.close()
-        return None, None, "❌ This player is not currently in Legend League."
+        return None, None, None, "❌ This player is not currently in Legend League."
     season_trophies = player_data[2]
     rank = player_data[3]
 
-    embed, opponents = await build_legend_embed(player, session, day_offset=0, season_trophies=season_trophies, rank=rank, initial_rank=player.initial_rank)
-    session.close()
+    try:
+        embed, card_file, opponents = await build_legend_embed(player, session, day_offset=0, season_trophies=season_trophies, rank=rank, initial_rank=player.initial_rank)
+    finally:
+        session.close()
     view = LegendView(player.tag, opponents=opponents)
-    return embed, view, None
+    return embed, card_file, view, None
 
 
 SEASON_EPOCH = datetime(2026, 5, 18, 5, 0, 0, tzinfo=UTC)  # = 7:00 Warsaw (CEST)
@@ -110,26 +141,78 @@ def get_season_window(season: int):
     return start, end
 
 
-def get_filled_defense_trophies(session, player, day_offset: int, real_def_count: int) -> int:
+# Per-slot fill used when a finished day has attacks but no defenses at all (no same-day
+# average exists). PROVISIONAL: two observed cases were about -40 per slot; not confirmed.
+ZERO_DEFENSE_FILL_PER_SLOT = -40
+
+
+def get_filled_defenses(defense_trophies: list[int], day_offset: int, attack_count: int) -> tuple[int, int]:
+    """Defenses the game auto-fills when a legend day ENDS.
+
+    Since every attack guarantees a defense, a finished day is topped up only for the
+    defenses the player was owed and did not get: missing = attacks - defenses (attacks
+    capped at 8). Days where defenses >= attacks (e.g. 7/7, 6/6, 0/1) get no fill. Each
+    filled slot uses that same day's average defense loss truncated toward zero
+    (provisional: matches roughly half of the checked 8/7 days exactly); with no defenses
+    that day ZERO_DEFENSE_FILL_PER_SLOT is used (provisional).
+
+    Returns (missing_count, trophies_per_filled_slot). Today (day_offset >= 0) is never filled."""
+    if day_offset >= 0:
+        return 0, 0
+    n = len(defense_trophies)
+    missing = max(0, min(attack_count, 8) - n)
+    missing = min(missing, max(0, 8 - n))
+    if missing == 0:
+        return 0, 0
+    per_slot = int(sum(defense_trophies) / n) if n else ZERO_DEFENSE_FILL_PER_SLOT
+    return missing, per_slot
+
+
+def _day_rows(session, player, day_offset: int):
+    """(attacks, defenses) of one legend day, chronological, last 8 of each."""
+    start, end = get_day_window(day_offset)
+    rows = session.query(Attack).filter(
+        Attack.player_id == player.id,
+        Attack.created_at >= start,
+        Attack.created_at < end,
+    ).order_by(Attack.created_at.asc()).all()
+    attacks = [a for a in rows if a.is_attack][-8:]
+    defenses = [d for d in rows if not d.is_attack][-8:]
+    return attacks, defenses
+
+
+def _day_net(session, player, day_offset: int) -> int:
+    attacks, defenses = _day_rows(session, player, day_offset)
+    def_trophies = [d.trophies for d in defenses]
+    filled_count, filled_per = get_filled_defenses(def_trophies, day_offset, len(attacks))
+    return sum(a.trophies for a in attacks) + sum(def_trophies) + filled_count * filled_per
+
+
+def _trophies_after_day(session, player, day_offset: int, season_trophies: int | None) -> int | None:
+    """Trophies at the end of a past legend day (or now, for today), walking back from the
+    current trophy count. None when unknown, when the day lies before the current season, or
+    when the player was not tracked for the whole day (untracked days would count as net 0)."""
+    if season_trophies is None:
+        return None
     if day_offset == 0:
-        return 0
-    if real_def_count >= 8:
-        return 0
-    missing = 8 - real_def_count
-    prev_trophies = []
-    for offset in [day_offset - 1, day_offset - 2]:
-        start, end = get_day_window(offset)
-        defs = session.query(Attack).filter(
-            Attack.player_id == player.id,
-            Attack.created_at >= start,
-            Attack.created_at < end,
-            Attack.is_attack == False,
-        ).all()
-        prev_trophies.extend(d.trophies for d in defs)
-    if not prev_trophies:
-        return 0
-    avg = sum(prev_trophies) / len(prev_trophies)
-    return round(avg * missing)
+        return season_trophies
+    start, _ = get_day_window(day_offset)
+    if start < current_season_epoch():
+        return None
+    if player.tracked_since is not None and player.tracked_since.replace(tzinfo=UTC) > start:
+        return None
+    return season_trophies - sum(_day_net(session, player, o) for o in range(day_offset + 1, 1))
+
+
+async def _live_stats(player) -> tuple[int | None, int | None]:
+    """(season_trophies, rank) from the API, falling back to the DB copy of the trophies."""
+    try:
+        data = await get_player(player.tag)
+    except Exception:
+        data = None
+    if data:
+        return data[2], data[3]
+    return player.season_trophies, None
 
 
 async def _fetch_opponent_names(tags: list[str]) -> dict[str, str]:
@@ -149,103 +232,155 @@ def _format_opponent_line(tag: str, name: str | None, icon: str, stars: int, des
     return f"{icon} `{stars}⭐ {destruction:>3}% {trophies:>+4}` [{label}]({player_profile_url(tag)})"
 
 
-async def build_legend_embed(player, session, day_offset: int, season_trophies=None, rank=None, initial_rank=None):
-    start, end = get_day_window(day_offset)
+LEGEND_CARD_FILENAME = "legend_day.png"
 
-    attacks = session.query(Attack).filter(
-        Attack.player_id == player.id,
-        Attack.created_at >= start,
-        Attack.created_at < end,
-        Attack.is_attack == True,
-    ).order_by(Attack.created_at.asc()).all()
 
-    defenses = session.query(Attack).filter(
-        Attack.player_id == player.id,
-        Attack.created_at >= start,
-        Attack.created_at < end,
-        Attack.is_attack == False,
-    ).order_by(Attack.created_at.asc()).all()
-
-    last_8 = attacks[::-1][:8]
-    total = len(last_8)
-    total_trophies = sum(a.trophies for a in last_8)
-    avg_stars = sum(a.stars for a in last_8) / total if total else 0
-
-    last_8_def = defenses[::-1][:8]
-    total_trophies_def = sum(d.trophies for d in last_8_def)
-    filled_count = max(0, 8 - len(last_8_def))
-    filled_trophies = get_filled_defense_trophies(session, player, day_offset, len(last_8_def))
-    total_trophies_def_net = total_trophies_def + filled_trophies
-
+def _day_label(day_offset: int) -> str:
     if day_offset == 0:
-        day_label = "Today"
-    elif day_offset == -1:
-        day_label = "Yesterday"
-    else:
-        day_label = f"{abs(day_offset)} days ago"
+        return "Today"
+    if day_offset == -1:
+        return "Yesterday"
+    return f"{abs(day_offset)} days ago"
 
-    opponent_names = await _fetch_opponent_names([a.defender for a in last_8] + [d.defender for d in last_8_def])
 
-    attacks_text = "\n".join(
-        _format_opponent_line(a.defender, opponent_names.get(a.defender), "⚔️", a.stars, a.destruction, a.trophies)
-        for a in last_8
-    ) or "—"
-    def_lines = [
-        _format_opponent_line(d.defender, opponent_names.get(d.defender), "🛡️", d.stars, d.destruction, d.trophies)
-        for d in last_8_def
-    ]
-    if filled_count > 0:
-        def_lines.append(f"🛡️ `{filled_trophies:>+4} x{filled_count}` (filled)")
-    defenses_text = "\n".join(def_lines) or "—"
+async def build_legend_embed(player, session, day_offset: int, season_trophies=None, rank=None, initial_rank=None):
+    """Gathers one legend day and returns (embed, file, opponents).
 
+    `file` is the rendered image card (discord.File, referenced by the embed image) or None
+    when rendering failed and the embed carries the classic text fields instead.
+    `season_trophies` is the player's CURRENT trophy count; past days walk back from it.
+    `rank` / `initial_rank` are only shown for today."""
+    start, _end = get_day_window(day_offset)
+    attacks, defenses = _day_rows(session, player, day_offset)
+
+    total = len(attacks)
+    total_trophies = sum(a.trophies for a in attacks)
+    avg_stars = sum(a.stars for a in attacks) / total if total else 0
+
+    def_trophies = [d.trophies for d in defenses]
+    total_trophies_def = sum(def_trophies)
+    filled_count, filled_per = get_filled_defenses(def_trophies, day_offset, total)
+    filled_trophies = filled_count * filled_per
+    total_trophies_def_net = total_trophies_def + filled_trophies
     net = total_trophies + total_trophies_def_net
-    if rank is not None and initial_rank is not None:
-        diff_str = f" ({initial_rank - rank:+})" if initial_rank != rank else ""
-        rank_line = f"Rank: #{rank}{diff_str} (start: #{initial_rank})\n"
-    elif rank is not None:
-        rank_line = f"Rank: #{rank}\n"
-    else:
-        rank_line = ""
 
-    trophy_line = f"Current: {season_trophies} 🏆\n" if season_trophies is not None else ""
-    reset_line = f"Reset: {season_trophies - net} 🏆\n" if season_trophies is not None else ""
+    end_trophies = _trophies_after_day(session, player, day_offset, season_trophies)
+    start_trophies = end_trophies - net if end_trophies is not None else None
+    if day_offset != 0:
+        rank = initial_rank = None
 
-    tracked_line = ""
+    day_label = _day_label(day_offset)
+    opponent_names = await _fetch_opponent_names([a.defender for a in attacks] + [d.defender for d in defenses])
+
+    tracked_str = None
     if player.tracked_since:
-        ts = player.tracked_since.replace(tzinfo=UTC).astimezone(WARSAW)
-        tracked_line = f"Tracked since: {ts.strftime('%Y-%m-%d')}\n"
+        tracked_str = player.tracked_since.replace(tzinfo=UTC).astimezone(WARSAW).strftime("%Y-%m-%d")
 
-    embed = discord.Embed(title=f"📊 {player.name} ({player.tag}) — {day_label}", color=0x8B4513)
-    embed.add_field(
-        name="🏆 Overview",
-        value=(
-            f"{rank_line}{trophy_line}{reset_line}"
-            f"⚔️ {total} / 🛡️ {len(last_8_def)}{f' (+{filled_count} filled)' if filled_count else ''}\n"
-            f"Avg ⭐: {avg_stars:.2f}\n"
-            f"Trophies: {total_trophies:+}\n"
-            f"Defenses: {total_trophies_def_net:+}\n"
-            f"Net: {net:+}\n"
-            f"{tracked_line}"
-        ),
-        inline=False,
+    # ---- image card
+    card_file = None
+    try:
+        card = LegendCardData(
+            name=player.name or player.tag,
+            tag=player.tag,
+            day_label=day_label,
+            day_date=f"{start:%a}, {start:%b} {start.day}, {start.year}",
+            is_finished=day_offset < 0,
+            attacks=[LegendCardRow(opponent_names.get(a.defender) or a.defender, a.stars, a.destruction, a.trophies,
+                                   tag=a.defender)
+                     for a in attacks],
+            defenses=[LegendCardRow(opponent_names.get(d.defender) or d.defender, d.stars, d.destruction, d.trophies,
+                                    tag=d.defender)
+                      for d in defenses],
+            filled_count=filled_count,
+            filled_per_slot=filled_per,
+            rank=rank,
+            rank_start=initial_rank if rank is not None else None,
+            start_trophies=start_trophies,
+            end_trophies=end_trophies,
+            tracked_since=tracked_str,
+        )
+        buf = await asyncio.to_thread(render_legend_card, card)
+        card_file = discord.File(buf, filename=LEGEND_CARD_FILENAME)
+    except Exception as e:
+        print(f"[legend_day] card render failed for {player.tag}, falling back to text embed: {e!r}")
+        traceback.print_exc()
+
+    embed = discord.Embed(
+        title=f"📊 {player.name} ({player.tag}) — {day_label}",
+        url=player_profile_url(player.tag),
+        color=0x8B4513,
     )
-    embed.add_field(name="⚔️ Last Attacks", value=attacks_text, inline=False)
-    embed.add_field(name="🛡️ Last Defenses", value=defenses_text, inline=False)
+
+    if card_file is not None:
+        filled_str = f" (+{filled_count} filled)" if filled_count else ""
+        lines = [
+            f"**Net {net:+}** · ⚔️ {total}/8 {total_trophies:+} · 🛡️ {len(defenses)}/8{filled_str} {total_trophies_def_net:+}",
+        ]
+        if start_trophies is not None:
+            end_label = "End" if day_offset < 0 else "Now"
+            lines.append(f"Start {start_trophies} → {end_label} {end_trophies} 🏆")
+        if rank is not None:
+            lines.append(f"Rank #{rank}")
+        embed.description = "\n".join(lines)
+        embed.set_image(url=f"attachment://{LEGEND_CARD_FILENAME}")
+    else:
+        last_8 = attacks[::-1]
+        last_8_def = defenses[::-1]
+        attacks_text = "\n".join(
+            _format_opponent_line(a.defender, opponent_names.get(a.defender), "⚔️", a.stars, a.destruction, a.trophies)
+            for a in last_8
+        ) or "—"
+        def_lines = [
+            _format_opponent_line(d.defender, opponent_names.get(d.defender), "🛡️", d.stars, d.destruction, d.trophies)
+            for d in last_8_def
+        ]
+        if filled_count > 0:
+            def_lines.append(f"🛡️ `{filled_per:>+4} x{filled_count}` (filled)")
+        defenses_text = "\n".join(def_lines) or "—"
+
+        if rank is not None and initial_rank is not None:
+            diff_str = f" ({initial_rank - rank:+})" if initial_rank != rank else ""
+            rank_line = f"Rank: #{rank}{diff_str} (start: #{initial_rank})\n"
+        elif rank is not None:
+            rank_line = f"Rank: #{rank}\n"
+        else:
+            rank_line = ""
+
+        end_label = "End of day" if day_offset < 0 else "Current"
+        trophy_line = f"{end_label}: {end_trophies} 🏆\n" if end_trophies is not None else ""
+        reset_line = f"Reset: {start_trophies} 🏆\n" if start_trophies is not None else ""
+        tracked_line = f"Tracked since: {tracked_str}\n" if tracked_str else ""
+
+        embed.add_field(
+            name="🏆 Overview",
+            value=(
+                f"{rank_line}{trophy_line}{reset_line}"
+                f"⚔️ {total} / 🛡️ {len(defenses)}{f' (+{filled_count} filled)' if filled_count else ''}\n"
+                f"Avg ⭐: {avg_stars:.2f}\n"
+                f"Trophies: {total_trophies:+}\n"
+                f"Defenses: {total_trophies_def_net:+}\n"
+                f"Net: {net:+}\n"
+                f"{tracked_line}"
+            ),
+            inline=False,
+        )
+        embed.add_field(name="⚔️ Last Attacks", value=attacks_text, inline=False)
+        embed.add_field(name="🛡️ Last Defenses", value=defenses_text, inline=False)
 
     opponents = []
     seen_tags = set()
-    for a in last_8:
+    for a in attacks[::-1]:
         if a.defender not in seen_tags:
             seen_tags.add(a.defender)
             label = opponent_names.get(a.defender, a.defender)
             opponents.append((a.defender, label, f"⚔️ {a.stars}⭐ {a.destruction}% {a.trophies:+} ({a.defender})"))
-    for d in last_8_def:
+    for d in defenses[::-1]:
         if d.defender not in seen_tags:
             seen_tags.add(d.defender)
             label = opponent_names.get(d.defender, d.defender)
             opponents.append((d.defender, label, f"🛡️ {d.stars}⭐ {d.destruction}% {d.trophies:+} ({d.defender})"))
 
-    return embed, opponents
+    return embed, card_file, opponents
 
 
 def build_season_embed(player, session, season_trophies: int | None) -> discord.Embed:
@@ -380,17 +515,19 @@ class LegendView(discord.ui.View):
         session.close()
         season_view = SeasonView(self.player_tag)
         season_view.message = self.message
-        await interaction.response.edit_message(embed=embed, view=season_view)
+        # attachments=[] drops the day card image, which would otherwise linger under the season embed
+        await interaction.response.edit_message(embed=embed, view=season_view, attachments=[])
 
     @discord.ui.select(placeholder="🔍 Check an opponent...", min_values=1, max_values=1, options=[discord.SelectOption(label="—")])
     async def opponent_select(self, select: discord.ui.Select, interaction: discord.Interaction):
         tag = select.values[0]
         await interaction.response.defer(ephemeral=True)
-        embed, view, error = await render_legend_day_for_tag(tag)
+        embed, card_file, view, error = await render_legend_day_for_tag(tag)
         if error:
             await interaction.followup.send(error, ephemeral=True)
             return
-        message = await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        kwargs = {"view": view} if view else {}
+        message = await interaction.followup.send(embed=embed, ephemeral=True, **kwargs, **_send_file_kwargs(card_file))
         if view:
             view.message = message
 
@@ -398,16 +535,21 @@ class LegendView(discord.ui.View):
         try:
             await interaction.response.defer()
             session = Session()
-            player = session.query(Player).filter_by(tag=self.player_tag).first()
-            embed, opponents = await build_legend_embed(player, session, self.day_offset)
-            session.close()
+            try:
+                player = session.query(Player).filter_by(tag=self.player_tag).first()
+                season_trophies, rank = await _live_stats(player)
+                embed, card_file, opponents = await build_legend_embed(
+                    player, session, self.day_offset,
+                    season_trophies=season_trophies, rank=rank, initial_rank=player.initial_rank,
+                )
+            finally:
+                session.close()
             self._update_opponent_select(opponents)
-            await interaction.edit_original_response(embed=embed, view=self)
+            await interaction.edit_original_response(embed=embed, view=self, **_edit_file_kwargs(card_file))
         except Exception as e:
             print(f"[LegendView._render] {e}")
-            import traceback; traceback.print_exc()
-            if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True)
+            traceback.print_exc()
+            await _report_view_error(interaction, e)
 
 
 class SeasonView(discord.ui.View):
@@ -427,13 +569,25 @@ class SeasonView(discord.ui.View):
 
     @discord.ui.button(label="◀ Back", style=discord.ButtonStyle.secondary)
     async def back(self, _button: discord.ui.Button, interaction: discord.Interaction):
-        session = Session()
-        player = session.query(Player).filter_by(tag=self.player_tag).first()
-        embed, opponents = await build_legend_embed(player, session, day_offset=0)
-        session.close()
-        legend_view = LegendView(self.player_tag, opponents=opponents)
-        legend_view.message = self.message
-        await interaction.response.edit_message(embed=embed, view=legend_view)
+        try:
+            await interaction.response.defer()
+            session = Session()
+            try:
+                player = session.query(Player).filter_by(tag=self.player_tag).first()
+                season_trophies, rank = await _live_stats(player)
+                embed, card_file, opponents = await build_legend_embed(
+                    player, session, day_offset=0,
+                    season_trophies=season_trophies, rank=rank, initial_rank=player.initial_rank,
+                )
+            finally:
+                session.close()
+            legend_view = LegendView(self.player_tag, opponents=opponents)
+            legend_view.message = self.message
+            await interaction.edit_original_response(embed=embed, view=legend_view, **_edit_file_kwargs(card_file))
+        except Exception as e:
+            print(f"[SeasonView.back] {e}")
+            traceback.print_exc()
+            await _report_view_error(interaction, e)
 
 
 async def tag_autocomplete(ctx: discord.AutocompleteContext):
@@ -650,11 +804,12 @@ class LegendCog(discord.Cog):
         tag: discord.Option(str, "Player tag, e.g. #ABC123", autocomplete=tag_autocomplete),
     ):
         await ctx.defer()
-        embed, view, error = await render_legend_day_for_tag(tag)
+        embed, card_file, view, error = await render_legend_day_for_tag(tag)
         if error:
             await ctx.followup.send(error)
             return
-        message = await ctx.followup.send(embed=embed, view=view)
+        kwargs = {"view": view} if view else {}
+        message = await ctx.followup.send(embed=embed, **kwargs, **_send_file_kwargs(card_file))
         if view:
             view.message = message
 
