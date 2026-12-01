@@ -1,8 +1,10 @@
 import re
 import os
 import json
+import asyncio
 import discord
 from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse, parse_qs
 
 from db import Session
@@ -29,8 +31,10 @@ TROOP_DATA = {
     65:  ("Dragon Rider",       25,  False),
     95:  ("Electro Titan",      32,  False),
     110: ("Root Rider",         20,  False),
-    132: ("Thrower",            15,  False),
-    177: ("Meteor Golem",       30,  False),
+    132: ("Thrower",            16,  False),
+    177: ("Meteor Golem",       40,  False),
+    208: ("Frost Yeti",         26,  False),
+    210: ("Bash Buck",          28,  False),
     # Dark Elixir troops
     10:  ("Minion",             2,   True),
     11:  ("Hog Rider",          5,   False),
@@ -42,8 +46,9 @@ TROOP_DATA = {
     58:  ("Ice Golem",          15,  True),
     82:  ("Headhunter",         6,   True),
     97:  ("Apprentice Warden",  20,  True),
+    109: ("Ruin Witch",         26,  False),
     123: ("Druid",              16,  False),
-    150: ("Furnace",            16,  False),
+    150: ("Furnace",            18,  False),
     # Super troops
     26:  ("Super Barbarian",    5,   True),
     27:  ("Super Archer",       12,  False),
@@ -57,7 +62,7 @@ TROOP_DATA = {
     56:  ("Super Miner",        24,  False),
     147: ("Super Yeti",         35,  False),
     84:  ("Super Minion",       12,  True),
-    98:  ("Super Hog Rider",    8,   False),
+    98:  ("Super Hog Rider",    12,  False),
     64:  ("Super Valkyrie",     20,  True),
     66:  ("Super Witch",        40,  False),
     76:  ("Ice Hound",          40,  True),
@@ -72,10 +77,24 @@ TROOP_DATA = {
     92:  ("Battle Drill",       1,   False),
     135: ("Troop Launcher",     1,   False),
     188: ("Sky Wagon",          1,   False),
+    # Squads (Squad Barracks, added in the late-November 2026 update).
+    # Support squads are excluded from the heuristic category like their base troops.
+    195: ("Barch Squad",            15,  True),
+    196: ("Giant Wizard Squad",     25,  False),
+    197: ("Wall Breaker Squad",     8,   True),
+    198: ("Minion Squad",           12,  True),
+    199: ("Balloon Squad",          16,  False),
+    200: ("Golem Witch Squad",      55,  False),
+    201: ("Hog Rider Squad",        48,  False),
+    202: ("Miner Squad",            48,  False),
+    203: ("Healer Squad",           70,  True),
+    204: ("P.E.K.K.A Titan Squad",  46,  False),
+    205: ("Dragons Squad",          85,  False),
+    206: ("Baby Dragon Squad",      26,  False),
 }
 
 SPELL_DATA = {
-    0:   ("Lightning",     2),
+    0:   ("Lightning",     1),
     1:   ("Healing",       2),
     2:   ("Rage",          2),
     3:   ("Jump",          2),
@@ -84,7 +103,9 @@ SPELL_DATA = {
     35:  ("Invisibility",  1),
     53:  ("Recall",        2),
     98:  ("Revive",        2),
-    120: ("Totem",         2),
+    120: ("Totem",         1),
+    123: ("Angry",         1),
+    153: ("Heroic",        2),
     9:   ("Poison",        1),
     10:  ("Earthquake",    1),
     11:  ("Haste",         1),
@@ -139,22 +160,44 @@ EQUIPMENT_DATA = {
     17: "Giant Arrow",
     18: "Eternal Spark",
     19: "Heroic Torch",
-    20: "Spiritual Possession",
+    20: "Healer Puppet",
+    22: "Fireball",
+    24: "Rage Gem",
     32: "Snake Bracelet",
     34: "Healing Tome",
+    35: "Dark Crown",
     39: "Magic Mirror",
+    40: "Electro Boots",
+    41: "Lavaloon Puppet",
+    42: "Henchmen Puppet",
     43: "Dark Orb",
+    44: "Metal Pants",
+    47: "Noble Iron",
     48: "Action Figure",
     49: "Meteor Staff",
+    50: "Frost Flake",
+    51: "Stick Horse",
     52: "Fire Heart",
-    56: "Monolith Arrow",
+    53: "Rocket Backpack",
+    56: "Stun Blaster",
+    57: "Flame Blower",
     59: "Electro Fangs",
+    60: "Revenge Deck",
+    61: "Portal Pendant",
 }
 
 
 TROOP_IDS = sorted(TROOP_DATA.keys())
 SPELL_IDS = sorted(SPELL_DATA.keys())
 EQUIP_IDS = sorted(EQUIPMENT_DATA.keys())
+
+# Reverse lookups (parse_army_link yields names); names are unique within each table.
+_TROOP_ID_BY_NAME = {v[0]: k for k, v in TROOP_DATA.items()}
+_SPELL_ID_BY_NAME = {v[0]: k for k, v in SPELL_DATA.items()}
+_EQUIP_ID_BY_NAME = {v: k for k, v in EQUIPMENT_DATA.items()}
+_TROOP_POS = {uid: i for i, uid in enumerate(TROOP_IDS)}
+_SPELL_POS = {uid: i for i, uid in enumerate(SPELL_IDS)}
+_EQUIP_POS = {uid: i for i, uid in enumerate(EQUIP_IDS)}
 
 _CLUSTERS_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "army_clusters.json")
 
@@ -169,6 +212,13 @@ def load_clusters() -> bool:
     try:
         with open(_CLUSTERS_PATH, "r") as f:
             data = json.load(f)
+        # Centroids are only valid for the exact unit tables they were trained on.
+        if (data.get("troop_ids") != TROOP_IDS or data.get("spell_ids") != SPELL_IDS
+                or data.get("equip_ids") != EQUIP_IDS):
+            _clusters = None
+            print("[army] army_clusters.json was trained on different unit tables — "
+                  "ignoring it (heuristic categories only). Re-run analyze_armies.py --save.")
+            return False
         _clusters = data["clusters"]
         print(f"[army] loaded {len(_clusters)} clusters from army_clusters.json")
         return True
@@ -191,31 +241,31 @@ def army_to_vector(code: str):
     troop_vec = np.zeros(len(TROOP_IDS))
     total_troop = 0
     for qty, name in parsed["troops"]:
-        uid = next((k for k, v in TROOP_DATA.items() if v[0] == name), None)
+        uid = _TROOP_ID_BY_NAME.get(name)
         if uid is None:
             continue
         space = qty * TROOP_DATA[uid][1]
-        troop_vec[TROOP_IDS.index(uid)] += space
+        troop_vec[_TROOP_POS[uid]] += space
         total_troop += space
 
     spell_vec = np.zeros(len(SPELL_IDS))
     total_spell = 0
     for qty, name in parsed["spells"]:
-        uid = next((k for k, v in SPELL_DATA.items() if v[0] == name), None)
+        uid = _SPELL_ID_BY_NAME.get(name)
         if uid is None:
             continue
         slots = qty * SPELL_DATA[uid][1]
-        spell_vec[SPELL_IDS.index(uid)] += slots
+        spell_vec[_SPELL_POS[uid]] += slots
         total_spell += slots
 
     equip_vec = np.zeros(len(EQUIP_IDS))
     total_equip = 0
     for hero in parsed["heroes"]:
         for equip_name in hero["equip"]:
-            uid = next((k for k, v in EQUIPMENT_DATA.items() if v == equip_name), None)
+            uid = _EQUIP_ID_BY_NAME.get(equip_name)
             if uid is None:
                 continue
-            equip_vec[EQUIP_IDS.index(uid)] += 1
+            equip_vec[_EQUIP_POS[uid]] += 1
             total_equip += 1
 
     if total_troop == 0:
@@ -337,7 +387,7 @@ def parse_army_code(code: str) -> dict[str, int]:
     parsed = parse_army_link(code)
     result: dict[str, int] = {}
     for qty, name in parsed["troops"]:
-        uid = next((k for k, v in TROOP_DATA.items() if v[0] == name), None)
+        uid = _TROOP_ID_BY_NAME.get(name)
         if uid is None:
             continue
         _, space, excluded = TROOP_DATA[uid]
@@ -414,30 +464,45 @@ class ArmyCog(discord.Cog):
         else:
             await ctx.followup.send("❌ `army_clusters.json` not found.", ephemeral=True)
 
-    @discord.slash_command(name="army_stats", description="Overall army composition stats across all players")
-    async def army_stats(self, ctx: discord.ApplicationContext):
+    @discord.slash_command(name="army_stats", description="Army composition stats across all players")
+    async def army_stats(
+        self,
+        ctx: discord.ApplicationContext,
+        days: discord.Option(int, "How many days back (default 3)", min_value=1, max_value=14, default=3),
+    ):
         await ctx.defer()
+        cutoff = datetime.now(UTC) - timedelta(days=days)
 
-        session = Session()
-        records = session.query(Attack).filter(Attack.army_share_code.isnot(None)).all()
-        session.close()
+        def _load_and_group():
+            # Only the needed columns, bounded by time; runs off the event loop.
+            session = Session()
+            try:
+                rows = (
+                    session.query(Attack.army_share_code, Attack.stars, Attack.trophies, Attack.is_attack)
+                    .filter(Attack.army_share_code.isnot(None), Attack.created_at >= cutoff)
+                    .all()
+                )
+            finally:
+                session.close()
+            atk, dfn = [], []
+            for code, st, tr, is_atk in rows:
+                (atk if is_atk else dfn).append((categorize_ml(code), st or 0, tr or 0))
+            return atk, dfn
 
-        if not records:
-            await ctx.followup.send("❌ No army data yet. Data is collected from new battles only.")
+        attacks, defenses = await asyncio.to_thread(_load_and_group)
+
+        if not attacks and not defenses:
+            await ctx.followup.send(f"❌ No army data in the last {days} day(s).")
             return
-
-        attacks = [a for a in records if a.is_attack]
-        defenses = [a for a in records if not a.is_attack]
 
         def build_rows(entries):
             counts: dict[str, int] = defaultdict(int)
             stars: dict[str, int] = defaultdict(int)
             trophies: dict[str, int] = defaultdict(int)
-            for a in entries:
-                cat = categorize(a.army_share_code)
+            for cat, st, tr in entries:
                 counts[cat] += 1
-                stars[cat] += a.stars
-                trophies[cat] += a.trophies
+                stars[cat] += st
+                trophies[cat] += tr
             total = len(entries)
             rows = sorted(counts.items(), key=lambda x: x[1], reverse=True)
             header = f"‎`{'#':>3} {'COUNT':>6} {'%':>5} {'AVG⭐':>6} {'AVG+':>5} `  **CATEGORY**"
@@ -454,7 +519,7 @@ class ArmyCog(discord.Cog):
                 lines.append(line)
             return "\n".join(lines), total
 
-        embed = discord.Embed(title="⚔️ Army Stats — All Players", color=0x8B4513)
+        embed = discord.Embed(title=f"⚔️ Army Stats — All Players — last {days} day(s)", color=0x8B4513)
 
         if attacks:
             atk_text, atk_total = build_rows(attacks)
@@ -464,7 +529,7 @@ class ArmyCog(discord.Cog):
             def_text, def_total = build_rows(defenses)
             embed.add_field(name=f"🛡️ Defenses ({def_total})", value=def_text, inline=False)
 
-        embed.set_footer(text=f"{len(records)} total entries with army data")
+        embed.set_footer(text=f"{len(attacks) + len(defenses)} entries with army data")
         await ctx.followup.send(embed=embed)
 
 

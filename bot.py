@@ -25,7 +25,15 @@ class ShunaBot(commands.Bot):
         await super().close()
 
 
-bot = ShunaBot(command_prefix="!", intents=intents)
+# Commands are guild-only by default: Discord does not enforce default_member_permissions
+# in DMs, so admin commands must never be reachable there. Commands that should work in DMs
+# (e.g. /legend_day) declare their own contexts explicitly.
+bot = ShunaBot(
+    command_prefix="!",
+    intents=intents,
+    default_command_contexts={discord.InteractionContextType.guild},
+    default_command_integration_types={discord.IntegrationType.guild_install},
+)
 
 COGS = [
     "cogs.legend",
@@ -81,6 +89,7 @@ async def on_application_command_error(_ctx, error):
 
 
 @bot.command()
+@commands.is_owner()
 async def fetch(ctx):
     session = Session()
     players = session.query(Player).all()

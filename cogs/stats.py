@@ -16,7 +16,7 @@ except ImportError:
 
 from coc_api import get_top_players
 from db import Session
-from helpers import WARSAW
+from helpers import legend_day_start
 from models import Attack, GuildConfig, Player
 from cogs.army import categorize_ml as categorize
 
@@ -32,6 +32,9 @@ def _build_single_chart(data: list, title: str, date_label: str) -> BytesIO:
     for spine in ('bottom', 'left'):
         ax.spines[spine].set_color('#4e5058')
 
+    # Percentages are shares of ALL attacks; unclassified ones are not drawn as a bar
+    # but still count in the denominator (their share is shown in the title).
+    total = sum(d[1] for d in data)
     data = [d for d in data if d[0] not in ('Unknown', 'Other')]
     if not data:
         ax.text(0.5, 0.5, 'No data', ha='center', va='center',
@@ -39,7 +42,6 @@ def _build_single_chart(data: list, title: str, date_label: str) -> BytesIO:
         ax.set_xticks([])
         ax.set_yticks([])
     else:
-        total  = sum(d[1] for d in data)
         data   = sorted(data, key=lambda x: x[1], reverse=True)[:15]
         cats   = [d[0] for d in data]
         counts = [d[1] for d in data]
@@ -47,10 +49,14 @@ def _build_single_chart(data: list, title: str, date_label: str) -> BytesIO:
         stars  = [d[2] for d in data]
         tri    = [d[3] for d in data]
 
+        # Legend attacks average ~2.2*, so fixed thresholds paint everything red.
+        # Colour relative to this chart's attack-weighted average instead.
+        mean_s = sum(s * n for s, n in zip(stars, counts)) / sum(counts)
+        band = 0.03
         colors = [
-            '#57f287' if s >= 2.7 else
-            '#fee75c' if s >= 2.3 else
-            '#ed4245'
+            '#57f287' if s >= mean_s + band else
+            '#ed4245' if s <= mean_s - band else
+            '#fee75c'
             for s in stars
         ]
 
@@ -68,9 +74,9 @@ def _build_single_chart(data: list, title: str, date_label: str) -> BytesIO:
                     va='center', color='#dcddde', fontsize=9)
 
         patches = [
-            mpatches.Patch(color='#57f287', label='avg >= 2.70*'),
-            mpatches.Patch(color='#fee75c', label='avg >= 2.30*'),
-            mpatches.Patch(color='#ed4245', label='avg < 2.30*'),
+            mpatches.Patch(color='#57f287', label=f'avg >= {mean_s + band:.2f}*'),
+            mpatches.Patch(color='#fee75c', label=f'avg ~ {mean_s:.2f}* (chart avg)'),
+            mpatches.Patch(color='#ed4245', label=f'avg <= {mean_s - band:.2f}*'),
         ]
         ax.legend(handles=patches, loc='lower right', fontsize=9,
                   facecolor='#2b2d31', edgecolor='#4e5058',
@@ -85,24 +91,33 @@ def _build_single_chart(data: list, title: str, date_label: str) -> BytesIO:
     return buf
 
 
-async def _collect_stats(top200_tags: set[str]):
-    loop   = asyncio.get_running_loop()
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+MIN_ATTACKS = 300  # below this the chart is not meaningful (e.g. data collection outage)
+
+
+def _closed_legend_day():
+    """(start, end) in UTC of the last fully finished legend day."""
+    end = legend_day_start(datetime.now(timezone.utc))
+    return end - timedelta(days=1), end
+
+
+async def _collect_stats(top200_tags: set[str], start: datetime, end: datetime):
+    loop = asyncio.get_running_loop()
 
     def _query():
         session = Session()
         try:
             rows = (
-                session.query(Attack, Player)
+                session.query(Attack.army_share_code, Attack.stars, Player.tag)
                 .join(Player, Attack.player_id == Player.id)
                 .filter(
                     Attack.is_attack == True,
                     Attack.army_share_code.isnot(None),
-                    Attack.created_at >= cutoff,
+                    Attack.created_at >= start,
+                    Attack.created_at < end,
                 )
                 .all()
             )
-            return [(a.army_share_code, a.stars or 0, p.tag) for a, p in rows]
+            return [(code, stars or 0, tag) for code, stars, tag in rows]
         finally:
             session.close()
 
@@ -133,6 +148,8 @@ async def _collect_stats(top200_tags: set[str]):
 class StatsCog(discord.Cog):
     def __init__(self, bot: discord.Bot):
         self.bot = bot
+        # pyplot is global state: two concurrent chart builds corrupt each other.
+        self._post_lock = asyncio.Lock()
         self.daily_stats.start()
 
     def cog_unload(self):
@@ -147,28 +164,47 @@ class StatsCog(discord.Cog):
                 print(f"[stats] {msg}")
             return
 
+        async def _abort(msg: str):
+            print(f"[stats] {msg}")
+            if ctx:
+                await ctx.followup.send(f"❌ {msg}")
+
         print("[stats] fetching top 200 players...")
         top_players = await get_top_players(200)
         top200_tags = {p["tag"] for p in top_players}
         print(f"[stats] got {len(top200_tags)} top players")
+        if len(top200_tags) < 150:
+            # API failure would silently move every top player into "Others".
+            await _abort(f"Top 200 ranking unavailable ({len(top200_tags)} tags) — stats not posted.")
+            return
 
-        print("[stats] collecting attack stats...")
-        top200_data, other_data = await _collect_stats(top200_tags)
+        start, end = _closed_legend_day()
+        print(f"[stats] collecting attack stats for {start:%Y-%m-%d %H:%M} – {end:%H:%M} UTC...")
+        top200_data, other_data = await _collect_stats(top200_tags, start, end)
         print(f"[stats] top200={len(top200_data)} categories, others={len(other_data)} categories")
 
-        date_label = datetime.now(WARSAW).strftime('%Y-%m-%d')
+        date_label = f"Legend day {start:%Y-%m-%d}"
         n_top = sum(d[1] for d in top200_data) if top200_data else 0
         n_oth = sum(d[1] for d in other_data)  if other_data  else 0
+        if n_top + n_oth < MIN_ATTACKS:
+            await _abort(f"Only {n_top + n_oth} attacks with army data for {start:%Y-%m-%d} "
+                         f"(minimum {MIN_ATTACKS}) — stats not posted.")
+            return
+
+        def _title(name, data, n):
+            unclassified = sum(d[1] for d in data if d[0] in ('Unknown', 'Other'))
+            pct = unclassified / n * 100 if n else 0
+            return f"{name}  ({n:,} attacks, {pct:.0f}% unclassified)"
 
         print("[stats] building charts...")
         loop = asyncio.get_running_loop()
         buf_top = await loop.run_in_executor(
             None, _build_single_chart, top200_data,
-            f"Top 200 Global  ({n_top:,} attacks)", date_label
+            _title("Top 200 Global", top200_data, n_top), date_label
         )
         buf_oth = await loop.run_in_executor(
             None, _build_single_chart, other_data,
-            f"Others  ({n_oth:,} attacks)", date_label
+            _title("Others", other_data, n_oth), date_label
         )
         print("[stats] charts built")
 
@@ -190,9 +226,9 @@ class StatsCog(discord.Cog):
                 continue
             try:
                 buf_top.seek(0)
-                await ch.send(file=discord.File(buf_top, filename=f"top200_{date_label}.png"))
+                await ch.send(file=discord.File(buf_top, filename=f"top200_{start:%Y-%m-%d}.png"))
                 buf_oth.seek(0)
-                await ch.send(file=discord.File(buf_oth, filename=f"others_{date_label}.png"))
+                await ch.send(file=discord.File(buf_oth, filename=f"others_{start:%Y-%m-%d}.png"))
                 sent += 1
             except Exception as e:
                 print(f"[stats] failed to post to guild {config.guild_id}: {e}")
@@ -200,10 +236,18 @@ class StatsCog(discord.Cog):
         if ctx:
             await ctx.followup.send(f"✅ Stats posted to {sent} channel(s).")
 
-    @tasks.loop(time=dt_time(hour=5, minute=5, tzinfo=timezone.utc))  # 5 min after legend reset
+    # Charts cover the legend day that ended at 05:00 UTC; posting a few hours later lets the
+    # worker finish pulling that day's last battles (a full refresh pass takes several hours).
+    @tasks.loop(time=dt_time(hour=10, minute=5, tzinfo=timezone.utc))
     async def daily_stats(self):
         print("[stats] posting daily army stats...")
-        await self._post_stats()
+        # Never let one failure stop the loop for good.
+        try:
+            async with self._post_lock:
+                await self._post_stats()
+        except Exception:
+            import traceback
+            traceback.print_exc()
 
     @daily_stats.before_loop
     async def before_daily_stats(self):
@@ -233,11 +277,23 @@ class StatsCog(discord.Cog):
             f"✅ Daily army stats will be posted in <#{ctx.channel_id}>.", ephemeral=True
         )
 
-    @discord.slash_command(name="stats_now", description="Post Legend League army stats now")
+    @discord.slash_command(
+        name="stats_now",
+        description="Post Legend League army stats now (bot owner only)",
+        default_member_permissions=discord.Permissions(administrator=True),
+    )
     async def stats_now(self, ctx: discord.ApplicationContext):
+        # Posts to every guild's stats channel, so only the bot owner may trigger it.
+        if not await self.bot.is_owner(ctx.author):
+            await ctx.respond("❌ Only the bot owner can use this command.", ephemeral=True)
+            return
+        if self._post_lock.locked():
+            await ctx.respond("⏳ Stats are already being generated, try again in a moment.", ephemeral=True)
+            return
         await ctx.defer()
         try:
-            await self._post_stats(ctx=ctx)
+            async with self._post_lock:
+                await self._post_stats(ctx=ctx)
         except Exception as e:
             import traceback
             traceback.print_exc()
