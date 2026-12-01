@@ -8,7 +8,7 @@ from sqlalchemy import case, func
 from coc_api import get_clan, get_clan_members, get_player, get_player_profile
 from db import Session
 from models import Attack, Clan, GuildClan, LegendDayRolePanel, Player
-from helpers import WARSAW, add_player_to_db, fetch_player_attacks, is_legend_i
+from helpers import WARSAW, add_player_to_db, fetch_player_attacks, is_legend_i, legend_day_start
 
 def player_profile_url(tag: str) -> str:
     return f"https://link.clashofclans.com/en?action=OpenPlayerProfile&tag={tag.replace('#', '%23')}"
@@ -54,7 +54,7 @@ async def render_legend_day_for_tag(tag: str) -> tuple[discord.Embed, "LegendVie
     return embed, view, None
 
 
-SEASON_EPOCH = datetime(2026, 5, 18, 7, 0, 0, tzinfo=WARSAW)
+SEASON_EPOCH = datetime(2026, 5, 18, 5, 0, 0, tzinfo=UTC)  # = 7:00 Warsaw (CEST)
 SEASON_DURATION = timedelta(days=28)
 MONTHS_EN = ["January", "February", "March", "April", "May", "June",
              "July", "August", "September", "October", "November", "December"]
@@ -84,7 +84,7 @@ def build_first_day_embed(player) -> discord.Embed:
 
 
 def current_season_epoch() -> datetime:
-    now = datetime.now(WARSAW)
+    now = datetime.now(UTC)
     if now < SEASON_EPOCH:
         return SEASON_EPOCH
     n = int((now - SEASON_EPOCH) / SEASON_DURATION)
@@ -98,12 +98,7 @@ def season_label(season: int) -> str:
 
 
 def get_day_window(day_offset: int):
-    now = datetime.now(WARSAW)
-    if now.hour < 7:
-        current_start = (now - timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
-    else:
-        current_start = now.replace(hour=7, minute=0, second=0, microsecond=0)
-    start = (current_start + timedelta(days=day_offset)).astimezone(UTC)
+    start = legend_day_start(datetime.now(UTC)) + timedelta(days=day_offset)
     end = start + timedelta(days=1)
     return start, end
 
@@ -264,11 +259,8 @@ def build_season_embed(player, session, season_trophies: int | None) -> discord.
 
     days: dict[int, dict] = {}
     for a in all_attacks:
-        local = a.created_at.replace(tzinfo=UTC).astimezone(WARSAW)
-        if local.hour < 7:
-            local -= timedelta(days=1)
-        day_start = local.replace(hour=7, minute=0, second=0, microsecond=0)
-        day_num = int((day_start - season_start.astimezone(WARSAW)).days) + 1
+        day_start = legend_day_start(a.created_at)
+        day_num = (day_start - season_start).days + 1
         if day_num not in days:
             days[day_num] = {"atk": 0, "def": 0}
         if a.is_attack:

@@ -200,7 +200,7 @@ class StatsCog(discord.Cog):
         if ctx:
             await ctx.followup.send(f"✅ Stats posted to {sent} channel(s).")
 
-    @tasks.loop(time=dt_time(hour=7, minute=5, tzinfo=WARSAW))
+    @tasks.loop(time=dt_time(hour=5, minute=5, tzinfo=timezone.utc))  # 5 min after legend reset
     async def daily_stats(self):
         print("[stats] posting daily army stats...")
         await self._post_stats()

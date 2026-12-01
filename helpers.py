@@ -1,7 +1,7 @@
 import asyncio
 import os
 from zoneinfo import ZoneInfo
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time as dt_time, timedelta
 
 import aiohttp
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -21,6 +21,17 @@ LEGEND_I_TIERS = ("Legend I", "Legend League I")
 
 def is_legend_i(league_tier: str | None) -> bool:
     return league_tier in LEGEND_I_TIERS
+
+
+# Legend day resets at 05:00 UTC all year (7:00 Warsaw in summer, 6:00 in winter).
+LEGEND_RESET_UTC = dt_time(hour=5, minute=0, tzinfo=UTC)
+
+
+def legend_day_start(ts: datetime) -> datetime:
+    """Start (UTC) of the legend day containing ts. Naive datetimes are treated as UTC."""
+    ts = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+    start = ts.replace(hour=LEGEND_RESET_UTC.hour, minute=LEGEND_RESET_UTC.minute, second=0, microsecond=0)
+    return start - timedelta(days=1) if ts < start else start
 
 _NOTIFY_GUILD_ID = os.getenv("NOTIFY_GUILD_ID", "")
 

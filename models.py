@@ -95,47 +95,6 @@ class WarAttack(Base):
     )
 
 
-class Transcript(Base):
-    __tablename__ = "transcripts"
-
-    id = Column(Integer, primary_key=True)
-    token = Column(String, unique=True)
-    guild_id = Column(String)
-    channel_name = Column(String)
-    closed_by = Column(String)
-    closed_at = Column(DateTime, default=lambda: datetime.now(UTC))
-    messages = Column(Text)
-
-
-class TicketPanel(Base):
-    __tablename__ = "ticket_panels"
-
-    id = Column(Integer, primary_key=True)
-    guild_id = Column(String)
-    message_id = Column(String, unique=True)
-    channel_id = Column(String)
-    types = Column(String, nullable=True)
-    msg_title = Column(String, nullable=True)
-    msg_description = Column(Text, nullable=True)
-    msg_color = Column(String, nullable=True)
-    msg_thumbnail = Column(String, nullable=True)
-    msg_image = Column(String, nullable=True)
-
-
-class TicketType(Base):
-    __tablename__ = "ticket_types"
-
-    id = Column(Integer, primary_key=True)
-    panel_id = Column(Integer, ForeignKey("ticket_panels.id", ondelete="CASCADE"))
-    name = Column(String)
-    button_color = Column(Integer, default=1, nullable=True)  # 1=blurple 2=gray 3=green 4=red
-    msg_title = Column(String, nullable=True)
-    msg_description = Column(Text, nullable=True)
-    msg_color = Column(String, nullable=True)
-    msg_thumbnail = Column(String, nullable=True)
-    msg_image = Column(String, nullable=True)
-
-
 class ClanMember(Base):
     __tablename__ = "clan_members"
 
@@ -260,14 +219,7 @@ class GuildConfig(Base):
     guild_id = Column(String, primary_key=True)
     staff_role_id = Column(String, nullable=True)
     clan_member_role_id = Column(String, nullable=True)
-    ticket_category_id = Column(String, nullable=True)
     log_channel_id = Column(String, nullable=True)
     stats_channel_id = Column(String, nullable=True)
     notify_new_players = Column(Boolean, default=False, nullable=False, server_default="false")
     notify_webhook_url = Column(String, nullable=True)
-    ticket_types = Column(String, nullable=True)
-    ticket_msg_title = Column(String, nullable=True)
-    ticket_msg_description = Column(Text, nullable=True)
-    ticket_msg_color = Column(String, nullable=True)
-    ticket_msg_thumbnail = Column(String, nullable=True)
-    ticket_msg_image = Column(String, nullable=True)

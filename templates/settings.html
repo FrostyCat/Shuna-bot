@@ -75,20 +75,6 @@
     <form method="post">
 
       <div class="form-group">
-        <label>Staff Role</label>
-        <select name="staff_role_id">
-          <option value="">— None —</option>
-          {% for role in roles %}
-            <option value="{{ role.id }}"
-              {% if config and config.staff_role_id == role.id %}selected{% endif %}>
-              {{ role.name }}
-            </option>
-          {% endfor %}
-        </select>
-        <div class="hint">Members with this role can see and claim tickets.</div>
-      </div>
-
-      <div class="form-group">
         <label>Clan Member Role</label>
         <select name="clan_member_role_id">
           <option value="">— None —</option>
@@ -113,21 +99,7 @@
             </option>
           {% endfor %}
         </select>
-        <div class="hint">Closed ticket logs are posted here.</div>
-      </div>
-
-      <div class="form-group">
-        <label>Ticket Category</label>
-        <select name="ticket_category_id">
-          <option value="">— None —</option>
-          {% for cat in categories %}
-            <option value="{{ cat.id }}"
-              {% if config and config.ticket_category_id == cat.id %}selected{% endif %}>
-              {{ cat.name }}
-            </option>
-          {% endfor %}
-        </select>
-        <div class="hint">New ticket channels are created inside this category.</div>
+        <div class="hint">Bot logs (e.g. account links) are posted here.</div>
       </div>
 
       <div class="form-actions">

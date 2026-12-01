@@ -1,9 +1,8 @@
 import asyncio
-from datetime import datetime, time as dt_time, timedelta
+from datetime import UTC, datetime, time as dt_time, timedelta
 
 from db import init_db
 from helpers import (
-    WARSAW,
     refresh_all_clans,
     refresh_all_players,
     refresh_all_wars,
@@ -16,8 +15,9 @@ REFRESH_CLANS_INTERVAL = 12 * 3600
 REFRESH_WARS_INTERVAL = 30 * 60
 SYNC_TOP_CLANS_INTERVAL = 168 * 3600
 
-SNAPSHOT_RANKS_TIME = dt_time(hour=6, minute=50, tzinfo=WARSAW)
-PRE_RESET_SWEEP_TIME = dt_time(hour=6, minute=55, tzinfo=WARSAW)
+# Legend day resets at 05:00 UTC; run these just before it.
+SNAPSHOT_RANKS_TIME = dt_time(hour=4, minute=50, tzinfo=UTC)
+PRE_RESET_SWEEP_TIME = dt_time(hour=4, minute=55, tzinfo=UTC)
 
 
 async def _run_periodic(name: str, interval_seconds: float, coro_fn, *, initial_delay: float = 0):
@@ -33,7 +33,7 @@ async def _run_periodic(name: str, interval_seconds: float, coro_fn, *, initial_
 
 async def _run_daily_at(name: str, target_time: dt_time, coro_fn):
     while True:
-        now = datetime.now(WARSAW)
+        now = datetime.now(target_time.tzinfo)
         target = now.replace(hour=target_time.hour, minute=target_time.minute, second=0, microsecond=0)
         if target <= now:
             target = target + timedelta(days=1)

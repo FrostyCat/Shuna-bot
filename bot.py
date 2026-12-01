@@ -33,7 +33,6 @@ COGS = [
     "cogs.player",
     "cogs.army",
     "cogs.tasks",
-    "cogs.tickets",
     "cogs.embeds",
     "cogs.config",
     "cogs.cwl_signup",

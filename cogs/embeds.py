@@ -150,15 +150,6 @@ class Embeds(commands.Cog):
             timestamp=datetime.utcnow(),
         )
         embed.add_field(
-            name="🎫 Tickets",
-            value=(
-                "`/ticket setup` — send the ticket panel\n"
-                "`/ticket add <user>` — add a user to a ticket\n"
-                "`/ticket remove <user>` — remove a user from a ticket"
-            ),
-            inline=False,
-        )
-        embed.add_field(
             name="🖼️ Embeds",
             value=(
                 "`/embed send` — send a custom embed\n"
