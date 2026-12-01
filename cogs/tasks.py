@@ -4,7 +4,7 @@ import discord
 
 from db import Session
 from models import Attack, Clan, Player
-from helpers import sync_top_clans
+from helpers import LEGEND_I_TIERS, sync_top_clans
 
 
 class TasksCog(discord.Cog):
@@ -28,7 +28,7 @@ class TasksCog(discord.Cog):
         try:
             def _query():
                 total_players  = session.query(Player).count()
-                legend_players = session.query(Player).filter_by(league_tier="Legend I").count()
+                legend_players = session.query(Player).filter(Player.league_tier.in_(LEGEND_I_TIERS)).count()
                 total_clans    = session.query(Clan).count()
                 total_attacks  = session.query(Attack).count()
                 return total_players, legend_players, total_clans, total_attacks

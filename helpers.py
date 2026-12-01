@@ -15,6 +15,13 @@ from models import Attack, Clan, GuildClan, GuildConfig, Player, WarAttack
 
 WARSAW = ZoneInfo("Europe/Warsaw")
 
+# CoC API renamed the top tier from "Legend I" to "Legend League I"; old rows keep the old name.
+LEGEND_I_TIERS = ("Legend I", "Legend League I")
+
+
+def is_legend_i(league_tier: str | None) -> bool:
+    return league_tier in LEGEND_I_TIERS
+
 _NOTIFY_GUILD_ID = os.getenv("NOTIFY_GUILD_ID", "")
 
 
@@ -242,7 +249,7 @@ async def refresh_one_player(tag: str, sem: asyncio.Semaphore, sleep: float = 0.
                 player.th_level = data[4]
             if len(data) > 5:
                 player.league_tier = data[5]
-            if player.league_tier == "Legend I":
+            if is_legend_i(player.league_tier):
                 await fetch_player_attacks(session, player)
             await asyncio.to_thread(session.commit)
         except Exception as e:

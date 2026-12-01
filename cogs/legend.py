@@ -8,7 +8,7 @@ from sqlalchemy import case, func
 from coc_api import get_clan, get_clan_members, get_player, get_player_profile
 from db import Session
 from models import Attack, Clan, GuildClan, LegendDayRolePanel, Player
-from helpers import WARSAW, add_player_to_db, fetch_player_attacks
+from helpers import WARSAW, add_player_to_db, fetch_player_attacks, is_legend_i
 
 def player_profile_url(tag: str) -> str:
     return f"https://link.clashofclans.com/en?action=OpenPlayerProfile&tag={tag.replace('#', '%23')}"
@@ -42,7 +42,7 @@ async def render_legend_day_for_tag(tag: str) -> tuple[discord.Embed, "LegendVie
         return embed, None, None
 
     player_data = await get_player(player.tag)
-    if not player_data or player_data[5] != "Legend I":
+    if not player_data or not is_legend_i(player_data[5]):
         session.close()
         return None, None, "❌ This player is not currently in Legend League."
     season_trophies = player_data[2]
@@ -538,7 +538,7 @@ def _legend_day_role_rows(discord_ids: list[str], start, end):
                 unlinked_ids.add(du.discord_id)
                 continue
             for player in du.players:
-                if player.league_tier == "Legend I":
+                if is_legend_i(player.league_tier):
                     legend_players.append(player)
 
         player_ids = [p.id for p in legend_players]
@@ -686,7 +686,7 @@ class LegendCog(discord.Cog):
         start, end = get_day_window(0)
         rows = []
         for player in discord_user.players:
-            if player.league_tier != "Legend I":
+            if not is_legend_i(player.league_tier):
                 continue
             attacks = session.query(Attack).filter(
                 Attack.player_id == player.id,
@@ -874,7 +874,7 @@ class LegendCog(discord.Cog):
             if is_first_day(player):
                 first_day_players.append(player.name)
                 continue
-            if player.league_tier != "Legend I":
+            if not is_legend_i(player.league_tier):
                 continue
             attacks = session.query(Attack).filter(
                 Attack.player_id == player.id,
