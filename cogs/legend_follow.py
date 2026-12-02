@@ -40,7 +40,7 @@ EVENT_CHOICES = {
 EVENT_LABELS = {"defense": "defenses", "attack": "attacks", "both": "attacks + defenses"}
 CUSTOM_ID_PREFIX = "lfw"
 
-# Same scope as /legend_day: usable in servers and in DMs with the bot.
+# Same scope as /legendday: usable in servers and in DMs with the bot.
 _CONTEXTS = {
     discord.InteractionContextType.guild,
     discord.InteractionContextType.bot_dm,

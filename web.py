@@ -1776,7 +1776,7 @@ def _linked_to_guild_member(db, guild_id: str, player_tag: str) -> bool:
 def _link_change_problem(db, guild_id: str, gc, player) -> str | None:
     """Why this server's admin may NOT change `player`'s Discord link (None = allowed).
 
-    Links are global (one row per player, used by every server and by /legend_day, /follow...),
+    Links are global (one row per player, used by every server and by /legendday, /follow...),
     so a server may only touch players of its own clan, and never take a link away from
     someone outside the server or from an account its owner verified with the API token.
     """

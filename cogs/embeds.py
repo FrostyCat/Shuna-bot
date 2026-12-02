@@ -152,7 +152,8 @@ class Embeds(commands.Cog):
         embed.add_field(
             name="🏆 Legend League",
             value=(
-                "`/legend_day` — legend day card for a player\n"
+                "`/legendday` — legend day card for a player (🔄 refresh button)\n"
+                "`/ranked` — weekly ranked tournament (Legend League II/III)\n"
                 "`/legend_day_user` — all linked accounts of a user\n"
                 "`/legend_day_role` — accounts of members with a role\n"
                 "`/legend_day_clan` — all members of a clan\n"

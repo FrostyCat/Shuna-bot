@@ -13,6 +13,7 @@ from coc_api import get_player, verify_player_token
 from db import Session
 from models import DiscordUser, Player, GuildConfig
 from helpers import add_player_to_db
+from utils.table_embeds import chunk_lines, send_embeds, table_embeds
 
 _NOTIFY_GUILD_ID = os.getenv("NOTIFY_GUILD_ID", "")
 
@@ -460,29 +461,18 @@ class LinkCog(discord.Cog):
                 th = str(player.th_level) if player.th_level else "—"
                 lines.append(f"‎`{name_col:<22} {coc_name:<18} {player.tag:<12} {th:>2}`")
 
-        embed = discord.Embed(title=f"👥 Members — {role.name}", color=0x8B4513)
-        desc = "\n".join(lines)
-        if len(desc) <= 4000:
-            embed.description = desc
-        else:
-            block = header
-            for line in lines[1:]:
-                if len(block) + len(line) + 1 > 1024:
-                    embed.add_field(name="", value=block, inline=False)
-                    block = line
-                else:
-                    block += "\n" + line
-            if block:
-                embed.add_field(name="", value=block, inline=False)
-
-        embed.set_footer(text=f"{len(role.members) - len(unlinked)} linked · {len(unlinked)} unlinked")
-        await ctx.followup.send(embed=embed)
+        # Big roles need several embeds/messages (one embed is capped at 6000 characters).
+        embeds = table_embeds(
+            f"👥 Members — {role.name}", header, lines[1:],
+            footer=f"{len(role.members) - len(unlinked)} linked · {len(unlinked)} unlinked",
+        )
+        await send_embeds(ctx.followup.send, embeds)
 
         if unlinked:
-            await ctx.followup.send(
-                "⚠️ No linked accounts: " + ", ".join(unlinked),
-                ephemeral=True,
-            )
+            names = [discord.utils.escape_markdown(n) for n in unlinked]
+            for i, chunk in enumerate(chunk_lines(None, names, limit=1900)):
+                prefix = "⚠️ No linked accounts: " if i == 0 else ""
+                await ctx.followup.send(prefix + chunk.replace("\n", ", "), ephemeral=True)
 
 
     @discord.slash_command(

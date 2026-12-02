@@ -10,8 +10,9 @@ from sqlalchemy import case, func
 from coc_api import get_clan, get_clan_members, get_player, get_player_profile
 from db import Session
 from models import Attack, Clan, GuildClan, LegendDayRolePanel, Player
-from helpers import WARSAW, add_player_to_db, fetch_player_attacks, is_legend, legend_day_start
+from helpers import WARSAW, add_player_to_db, fetch_player_attacks, is_legend, is_legend_i, legend_day_start
 from utils.legend_card import LegendCardData, LegendCardRow, render_legend_card
+from utils.table_embeds import fit_one_message, send_embeds, table_embeds
 
 def player_profile_url(tag: str) -> str:
     return f"https://link.clashofclans.com/en?action=OpenPlayerProfile&tag={tag.replace('#', '%23')}"
@@ -41,53 +42,55 @@ def _edit_file_kwargs(file: "discord.File | None") -> dict:
     return kwargs
 
 
-async def render_legend_day_for_tag(
-    tag: str,
-) -> tuple["discord.Embed | None", "discord.File | None", "discord.ui.View | None", str | None]:
-    """Returns (embed, card_file, view, error)."""
-    session = Session()
+def normalize_tag(tag: str) -> str:
+    tag = tag.strip().upper().replace("O", "0")
+    return tag if tag.startswith("#") else "#" + tag
 
-    tag = tag.upper().replace("O", "0")
-    if not tag.startswith("#"):
-        tag = "#" + tag
 
+async def resolve_player(session, tag: str):
+    """(player, error): the tracked player for a tag, added (with its battlelog) when new;
+    an existing player's battlelog is pulled now so the view is current."""
+    tag = normalize_tag(tag)
     player = session.query(Player).filter_by(tag=tag).first()
-    just_added = False
     if not player:
         # add_player_to_db already pulls the battlelog for a new player
         result = await add_player_to_db(tag, session)
         if not result["success"]:
-            session.close()
-            return None, None, None, "❌ " + result["error"]
-        player = session.query(Player).filter_by(tag=result["tag"]).first()
-        just_added = True
+            return None, "❌ " + result["error"]
+        return session.query(Player).filter_by(tag=result["tag"]).first(), None
+    await refresh_battles(session, player, force=True)
+    return player, None
 
-    if not just_added:
-        try:
-            await fetch_player_attacks(session, player)
-            await asyncio.get_running_loop().run_in_executor(None, session.commit)
-        except Exception as e:
-            print(f"[legend_day] fetch failed for {player.tag}: {e}")
-            await asyncio.get_running_loop().run_in_executor(None, session.rollback)
 
-    if is_first_day(player):
-        embed = build_first_day_embed(player)
-        session.close()
-        return embed, None, None, None
-
-    player_data = await get_player(player.tag)
-    if not player_data or not is_legend(player_data[5]):
-        session.close()
-        return None, None, None, "❌ This player is not currently in Legend League."
-    season_trophies = player_data[2]
-    rank = player_data[3]
-
+async def render_legend_day_for_tag(
+    tag: str,
+) -> tuple["discord.Embed | None", "discord.File | None", "discord.ui.View | None", str | None]:
+    """Returns (embed, card_file, view, error). Legend League II/III players get the
+    weekly ranked view instead (their battles are tournament battles, not legend days)."""
+    session = Session()
     try:
-        embed, card_file, opponents = await build_legend_embed(player, session, day_offset=0, season_trophies=season_trophies, rank=rank, initial_rank=player.initial_rank)
+        player, error = await resolve_player(session, tag)
+        if error:
+            return None, None, None, error
+
+        player_data = await get_player(player.tag)
+        if player_data and is_legend(player_data[5]) and not is_legend_i(player_data[5]):
+            from cogs.ranked import build_ranked_message
+            embed, view = await build_ranked_message(session, player, 0, player_data)
+            return embed, None, view, None
+
+        if is_first_day(player):
+            return build_first_day_embed(player), None, None, None
+
+        if not player_data or not is_legend(player_data[5]):
+            return None, None, None, "❌ This player is not currently in Legend League."
+
+        embed, card_file, opponents = await build_legend_embed(
+            player, session, day_offset=0, season_trophies=player_data[2], rank=player_data[3],
+            initial_rank=player.initial_rank)
+        return embed, card_file, legend_day_view(player.tag, opponents=opponents), None
     finally:
         session.close()
-    view = legend_day_view(player.tag, opponents=opponents)
-    return embed, card_file, view, None
 
 
 SEASON_EPOCH = datetime(2026, 5, 18, 5, 0, 0, tzinfo=UTC)  # = 7:00 Warsaw (CEST)
@@ -479,28 +482,16 @@ def build_legend_table_embeds(title: str, rows: list) -> list[discord.Embed]:
         clean_name = "".join(c for c in safe_name if c.isascii() or "Ā" <= c <= "ɏ").strip() or safe_name
         lines.append(f"‎`{nums}` ‎{clean_name}")
 
-    embed = discord.Embed(title=title, color=0x8B4513)
-    desc = "\n".join(lines)
-    if len(desc) <= 4000:
-        embed.description = desc
-    else:
-        block = header
-        for line in lines[1:]:
-            if len(block) + len(line) + 1 > 1024:
-                embed.add_field(name="", value=block, inline=False)
-                block = line
-            else:
-                block += "\n" + line
-        if block:
-            embed.add_field(name="", value=block, inline=False)
-    return [embed]
+    # Several embeds for big roles/clans; send with send_embeds (6000 chars per message).
+    return table_embeds(title, header, lines[1:])
 
 
 # ── Legend day buttons ──────────────────────────────────────────────────────
 # Stateless: everything a click needs (player tag, day) is in the component's custom_id,
 # and clicks are handled by LegendCog.on_interaction. So the buttons never expire and keep
 # working after a bot restart (in-memory views died after 1 h or on restart).
-# custom_ids:  ld:day:<tag>:<offset>   ld:season:<tag>   ld:opp:<tag>:<offset> (select)
+# custom_ids:  ld:day:<tag>:<offset>   ld:ref:<tag>:<offset> (refresh: pulls the battlelog first)
+#              ld:season:<tag>         ld:opp:<tag>:<offset> (select)
 LD_PREFIX = "ld"
 
 
@@ -513,6 +504,8 @@ def legend_day_view(player_tag: str, day_offset: int = 0, opponents: list | None
                                     disabled=day_offset >= 0))
     view.add_item(discord.ui.Button(label="📅 Season", style=discord.ButtonStyle.primary,
                                     custom_id=f"{LD_PREFIX}:season:{player_tag}"))
+    view.add_item(discord.ui.Button(label="🔄", style=discord.ButtonStyle.secondary,
+                                    custom_id=f"{LD_PREFIX}:ref:{player_tag}:{day_offset}"))
     if opponents:
         view.add_item(discord.ui.Select(
             custom_id=f"{LD_PREFIX}:opp:{player_tag}:{day_offset}",
@@ -530,7 +523,28 @@ def season_view(player_tag: str) -> discord.ui.View:
     return view
 
 
-async def _ld_show_day(interaction: discord.Interaction, player_tag: str, day_offset: int):
+REFRESH_COOLDOWN = 15.0                 # seconds between battlelog pulls for one tag via buttons
+_last_refresh: dict[str, float] = {}
+
+
+async def refresh_battles(session, player, force: bool = False) -> None:
+    """Pull the latest battlelog into the DB now (the worker only does it every few minutes).
+    Button clicks within REFRESH_COOLDOWN of the last pull reuse the stored data."""
+    now = time.monotonic()
+    if not force and now - _last_refresh.get(player.tag, 0.0) < REFRESH_COOLDOWN:
+        return
+    _last_refresh[player.tag] = now
+    if len(_last_refresh) > 5000:
+        _last_refresh.clear()
+    try:
+        await fetch_player_attacks(session, player)
+        await asyncio.to_thread(session.commit)
+    except Exception as e:
+        print(f"[refresh] battlelog fetch failed for {player.tag}: {str(e)[:200]}")
+        await asyncio.to_thread(session.rollback)
+
+
+async def _ld_show_day(interaction: discord.Interaction, player_tag: str, day_offset: int, refresh: bool = False):
     await interaction.response.defer()
     session = Session()
     try:
@@ -538,6 +552,8 @@ async def _ld_show_day(interaction: discord.Interaction, player_tag: str, day_of
         if not player:
             await interaction.followup.send(f"❌ Player `{player_tag}` is not tracked.", ephemeral=True)
             return
+        if refresh:
+            await refresh_battles(session, player)
         season_trophies, rank = await _live_stats(player)
         embed, card_file, opponents = await build_legend_embed(
             player, session, day_offset,
@@ -589,6 +605,8 @@ async def handle_legend_component(interaction: discord.Interaction) -> bool:
         action, tag = parts[1], parts[2]
         if action == "day":
             await _ld_show_day(interaction, tag, min(int(parts[3]), 0))
+        elif action == "ref":
+            await _ld_show_day(interaction, tag, min(int(parts[3]), 0), refresh=True)
         elif action == "season":
             await _ld_show_season(interaction, tag)
         elif action == "opp":
@@ -802,8 +820,8 @@ class LegendCog(discord.Cog):
         await handle_legend_component(interaction)
 
     @discord.slash_command(
-        name="legend_day",
-        description="Legend league stats for a player",
+        name="legendday",
+        description="Legend day card for a player (Legend League II/III: weekly ranked view)",
         integration_types={
             discord.IntegrationType.guild_install,
             discord.IntegrationType.user_install,
@@ -874,7 +892,7 @@ class LegendCog(discord.Cog):
             await ctx.followup.send(f"❌ {target.mention} has no accounts in Legend League (I–III).")
             return
         embeds = build_legend_table_embeds(f"📊 Legend Day — {target.display_name}", rows)
-        await ctx.followup.send(embeds=embeds)
+        await send_embeds(ctx.followup.send, embeds)
 
     @discord.slash_command(name="legend_day_role", description="Legend day stats for all accounts of users with a role")
     async def legend_day_role(
@@ -896,7 +914,7 @@ class LegendCog(discord.Cog):
         rows = _filter_sort_rows(rows)
 
         embeds = build_legend_table_embeds(f"📊 Legend Day — {role.name}", rows)
-        await ctx.followup.send(embeds=embeds)
+        await send_embeds(ctx.followup.send, embeds)
 
         if unlinked:
             await ctx.followup.send(f"⚠️ No linked accounts: {', '.join(unlinked)}")
@@ -983,6 +1001,7 @@ class LegendCog(discord.Cog):
                     message = None
 
             try:
+                embeds = fit_one_message(embeds)   # a panel is one message that gets edited
                 if message:
                     await message.edit(embeds=embeds)
                 else:
@@ -1075,13 +1094,15 @@ class LegendCog(discord.Cog):
         if first_day_players and embeds:
             embeds[0].add_field(
                 name="🆕 New to tracking",
-                value="\n".join(f"• {n}" for n in first_day_players) + "\n*First-day data skipped.*",
+                value=("\n".join(f"• {n}" for n in first_day_players[:40])
+                       + (f"\n… +{len(first_day_players) - 40} more" if len(first_day_players) > 40 else "")
+                       + "\n*First-day data skipped.*")[-1024:],
                 inline=False,
             )
         if clan.tracked_since and embeds:
             ts = clan.tracked_since.replace(tzinfo=UTC).astimezone(WARSAW)
             embeds[0].set_footer(text=f"{clan.tag} • tracked since {ts.strftime('%Y-%m-%d')}")
-        await ctx.followup.send(embeds=embeds)
+        await send_embeds(ctx.followup.send, embeds)
 
     @discord.slash_command(name="legend_stats_clan", description="3⭐ hit rate for clan members in legend league")
     async def legend_stats_clan(
@@ -1154,24 +1175,10 @@ class LegendCog(discord.Cog):
             clean_name = "".join(c for c in safe_name if c.isascii() or "Ā" <= c <= "ɏ").strip() or safe_name
             lines.append(f"‎`{nums}` ‎{clean_name}")
 
-        embed = discord.Embed(title=f"⚔️ Legend Stats — {clan.name} — {season_label_str}", color=0x8B4513)
-        desc = "\n".join(lines)
-        if len(desc) <= 4000:
-            embed.description = desc
-        else:
-            block = header
-            for line in lines[1:]:
-                if len(block) + len(line) + 1 > 1024:
-                    embed.add_field(name="", value=block, inline=False)
-                    block = line
-                else:
-                    block += "\n" + line
-            if block:
-                embed.add_field(name="", value=block, inline=False)
-
         tracked_str = f" • tracked since {clan.tracked_since.replace(tzinfo=UTC).astimezone(WARSAW).strftime('%Y-%m-%d')}" if clan.tracked_since else ""
-        embed.set_footer(text=f"{clan.tag} • {len(rows)} players{tracked_str}")
-        await ctx.followup.send(embed=embed)
+        embeds = table_embeds(f"⚔️ Legend Stats — {clan.name} — {season_label_str}", header, lines[1:],
+                              footer=f"{clan.tag} • {len(rows)} players{tracked_str}")
+        await send_embeds(ctx.followup.send, embeds)
 
     @discord.slash_command(name="legend_stats_role", description="3⭐ hit rate for all linked accounts of members with a role")
     async def legend_stats_role(

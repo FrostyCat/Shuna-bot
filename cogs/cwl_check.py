@@ -7,6 +7,7 @@ import discord
 
 from db import Session
 from models import Clan, DiscordUser, Player, WarAttack
+from utils.table_embeds import send_embeds
 
 _LEAGUE_ORDER = {
     "Champion League I":   0,
@@ -233,7 +234,7 @@ class CwlCheckCog(discord.Cog):
 
         title = f"⚔️ CWL 21★ — {role.name} — {season_label}"
         embeds = _build_embeds(title, results, member_by_id)
-        await ctx.followup.send(embeds=embeds[:10])
+        await send_embeds(ctx.followup.send, embeds)
 
 
 def setup(bot: discord.Bot):
