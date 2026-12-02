@@ -43,7 +43,7 @@ def _edit_file_kwargs(file: "discord.File | None") -> dict:
 
 async def render_legend_day_for_tag(
     tag: str,
-) -> tuple["discord.Embed | None", "discord.File | None", "LegendView | None", str | None]:
+) -> tuple["discord.Embed | None", "discord.File | None", "discord.ui.View | None", str | None]:
     """Returns (embed, card_file, view, error)."""
     session = Session()
 
@@ -86,7 +86,7 @@ async def render_legend_day_for_tag(
         embed, card_file, opponents = await build_legend_embed(player, session, day_offset=0, season_trophies=season_trophies, rank=rank, initial_rank=player.initial_rank)
     finally:
         session.close()
-    view = LegendView(player.tag, opponents=opponents)
+    view = legend_day_view(player.tag, opponents=opponents)
     return embed, card_file, view, None
 
 
@@ -496,134 +496,110 @@ def build_legend_table_embeds(title: str, rows: list) -> list[discord.Embed]:
     return [embed]
 
 
-class LegendView(discord.ui.View):
-    def __init__(self, player_tag: str, day_offset: int = 0, opponents: list | None = None):
-        super().__init__(timeout=3600)
-        self.player_tag = player_tag
-        self.day_offset = day_offset
-        self.message: discord.Message | None = None
-        self._update_buttons()
-        self._update_opponent_select(opponents or [])
+# ── Legend day buttons ──────────────────────────────────────────────────────
+# Stateless: everything a click needs (player tag, day) is in the component's custom_id,
+# and clicks are handled by LegendCog.on_interaction. So the buttons never expire and keep
+# working after a bot restart (in-memory views died after 1 h or on restart).
+# custom_ids:  ld:day:<tag>:<offset>   ld:season:<tag>   ld:opp:<tag>:<offset> (select)
+LD_PREFIX = "ld"
 
-    def _update_buttons(self):
-        self.next_day.disabled = self.day_offset >= 0
 
-    def _update_opponent_select(self, opponents: list):
-        if self.opponent_select in self.children:
-            self.remove_item(self.opponent_select)
-        if not opponents:
+def legend_day_view(player_tag: str, day_offset: int = 0, opponents: list | None = None) -> discord.ui.View:
+    view = discord.ui.View(timeout=None, store=False)
+    view.add_item(discord.ui.Button(label="◀", style=discord.ButtonStyle.secondary,
+                                    custom_id=f"{LD_PREFIX}:day:{player_tag}:{day_offset - 1}"))
+    view.add_item(discord.ui.Button(label="▶", style=discord.ButtonStyle.secondary,
+                                    custom_id=f"{LD_PREFIX}:day:{player_tag}:{day_offset + 1}",
+                                    disabled=day_offset >= 0))
+    view.add_item(discord.ui.Button(label="📅 Season", style=discord.ButtonStyle.primary,
+                                    custom_id=f"{LD_PREFIX}:season:{player_tag}"))
+    if opponents:
+        view.add_item(discord.ui.Select(
+            custom_id=f"{LD_PREFIX}:opp:{player_tag}:{day_offset}",
+            placeholder="🔍 Check an opponent...", min_values=1, max_values=1,
+            options=[discord.SelectOption(label=label[:100], value=tag, description=desc[:100])
+                     for tag, label, desc in opponents[:25]],
+        ))
+    return view
+
+
+def season_view(player_tag: str) -> discord.ui.View:
+    view = discord.ui.View(timeout=None, store=False)
+    view.add_item(discord.ui.Button(label="◀ Back", style=discord.ButtonStyle.secondary,
+                                    custom_id=f"{LD_PREFIX}:day:{player_tag}:0"))
+    return view
+
+
+async def _ld_show_day(interaction: discord.Interaction, player_tag: str, day_offset: int):
+    await interaction.response.defer()
+    session = Session()
+    try:
+        player = session.query(Player).filter_by(tag=player_tag).first()
+        if not player:
+            await interaction.followup.send(f"❌ Player `{player_tag}` is not tracked.", ephemeral=True)
             return
-        self.opponent_select.options = [
-            discord.SelectOption(label=label[:100], value=tag, description=desc[:100])
-            for tag, label, desc in opponents[:25]
-        ]
-        self.opponent_select.disabled = False
-        self.add_item(self.opponent_select)
+        season_trophies, rank = await _live_stats(player)
+        embed, card_file, opponents = await build_legend_embed(
+            player, session, day_offset,
+            season_trophies=season_trophies, rank=rank, initial_rank=player.initial_rank,
+        )
+    finally:
+        session.close()
+    await interaction.edit_original_response(
+        embed=embed, view=legend_day_view(player_tag, day_offset, opponents), **_edit_file_kwargs(card_file))
 
-    async def on_timeout(self):
-        for child in self.children:
-            child.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(view=self)
-            except Exception:
-                pass
 
-    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
-    async def prev_day(self, _button: discord.ui.Button, interaction: discord.Interaction):
-        self.day_offset -= 1
-        self._update_buttons()
-        await self._render(interaction)
-
-    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
-    async def next_day(self, _button: discord.ui.Button, interaction: discord.Interaction):
-        self.day_offset += 1
-        self._update_buttons()
-        await self._render(interaction)
-
-    @discord.ui.button(label="📅 Season", style=discord.ButtonStyle.primary)
-    async def season_log(self, _button: discord.ui.Button, interaction: discord.Interaction):
-        session = Session()
-        player = session.query(Player).filter_by(tag=self.player_tag).first()
+async def _ld_show_season(interaction: discord.Interaction, player_tag: str):
+    await interaction.response.defer()
+    session = Session()
+    try:
+        player = session.query(Player).filter_by(tag=player_tag).first()
+        if not player:
+            await interaction.followup.send(f"❌ Player `{player_tag}` is not tracked.", ephemeral=True)
+            return
         player_data = await get_player(player.tag)
         season_trophies = player_data[2] if player_data else None
         embed = build_season_embed(player, session, season_trophies)
+    finally:
         session.close()
-        season_view = SeasonView(self.player_tag)
-        season_view.message = self.message
-        # attachments=[] drops the day card image, which would otherwise linger under the season embed
-        await interaction.response.edit_message(embed=embed, view=season_view, attachments=[])
-
-    @discord.ui.select(placeholder="🔍 Check an opponent...", min_values=1, max_values=1, options=[discord.SelectOption(label="—")])
-    async def opponent_select(self, select: discord.ui.Select, interaction: discord.Interaction):
-        tag = select.values[0]
-        await interaction.response.defer(ephemeral=True)
-        embed, card_file, view, error = await render_legend_day_for_tag(tag)
-        if error:
-            await interaction.followup.send(error, ephemeral=True)
-            return
-        kwargs = {"view": view} if view else {}
-        message = await interaction.followup.send(embed=embed, ephemeral=True, **kwargs, **_send_file_kwargs(card_file))
-        if view:
-            view.message = message
-
-    async def _render(self, interaction: discord.Interaction):
-        try:
-            await interaction.response.defer()
-            session = Session()
-            try:
-                player = session.query(Player).filter_by(tag=self.player_tag).first()
-                season_trophies, rank = await _live_stats(player)
-                embed, card_file, opponents = await build_legend_embed(
-                    player, session, self.day_offset,
-                    season_trophies=season_trophies, rank=rank, initial_rank=player.initial_rank,
-                )
-            finally:
-                session.close()
-            self._update_opponent_select(opponents)
-            await interaction.edit_original_response(embed=embed, view=self, **_edit_file_kwargs(card_file))
-        except Exception as e:
-            print(f"[LegendView._render] {e}")
-            traceback.print_exc()
-            await _report_view_error(interaction, e)
+    # attachments=[] drops the day card image, which would otherwise linger under the season embed
+    await interaction.edit_original_response(embed=embed, view=season_view(player_tag), attachments=[])
 
 
-class SeasonView(discord.ui.View):
-    def __init__(self, player_tag: str):
-        super().__init__(timeout=3600)
-        self.player_tag = player_tag
-        self.message: discord.Message | None = None
+async def _ld_show_opponent(interaction: discord.Interaction, opponent_tag: str):
+    await interaction.response.defer(ephemeral=True)
+    embed, card_file, view, error = await render_legend_day_for_tag(opponent_tag)
+    if error:
+        await interaction.followup.send(error, ephemeral=True)
+        return
+    kwargs = {"view": view} if view else {}
+    await interaction.followup.send(embed=embed, ephemeral=True, **kwargs, **_send_file_kwargs(card_file))
 
-    async def on_timeout(self):
-        for child in self.children:
-            child.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(view=self)
-            except Exception:
-                pass
 
-    @discord.ui.button(label="◀ Back", style=discord.ButtonStyle.secondary)
-    async def back(self, _button: discord.ui.Button, interaction: discord.Interaction):
-        try:
-            await interaction.response.defer()
-            session = Session()
-            try:
-                player = session.query(Player).filter_by(tag=self.player_tag).first()
-                season_trophies, rank = await _live_stats(player)
-                embed, card_file, opponents = await build_legend_embed(
-                    player, session, day_offset=0,
-                    season_trophies=season_trophies, rank=rank, initial_rank=player.initial_rank,
-                )
-            finally:
-                session.close()
-            legend_view = LegendView(self.player_tag, opponents=opponents)
-            legend_view.message = self.message
-            await interaction.edit_original_response(embed=embed, view=legend_view, **_edit_file_kwargs(card_file))
-        except Exception as e:
-            print(f"[SeasonView.back] {e}")
-            traceback.print_exc()
-            await _report_view_error(interaction, e)
+async def handle_legend_component(interaction: discord.Interaction) -> bool:
+    """Handles ld:* component clicks. Returns False when the interaction is not ours."""
+    if interaction.type != discord.InteractionType.component:
+        return False
+    data = interaction.data or {}
+    custom_id = data.get("custom_id", "")
+    if not custom_id.startswith(f"{LD_PREFIX}:"):
+        return False
+    try:
+        parts = custom_id.split(":")
+        action, tag = parts[1], parts[2]
+        if action == "day":
+            await _ld_show_day(interaction, tag, min(int(parts[3]), 0))
+        elif action == "season":
+            await _ld_show_season(interaction, tag)
+        elif action == "opp":
+            values = data.get("values") or []
+            if values:
+                await _ld_show_opponent(interaction, values[0])
+    except Exception as e:
+        print(f"[legend_day buttons] {custom_id}: {e}")
+        traceback.print_exc()
+        await _report_view_error(interaction, e)
+    return True
 
 
 async def tag_autocomplete(ctx: discord.AutocompleteContext):
@@ -820,6 +796,10 @@ class LegendCog(discord.Cog):
 
     def cog_unload(self):
         self.update_legend_day_role_panels.cancel()
+
+    @discord.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        await handle_legend_component(interaction)
 
     @discord.slash_command(
         name="legend_day",
