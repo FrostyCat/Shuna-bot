@@ -281,6 +281,35 @@ class StatsCog(discord.Cog):
         )
 
     @discord.slash_command(
+        name="unset_stats_channel",
+        description="Stop posting daily Legend League army stats on this server",
+        default_member_permissions=discord.Permissions(administrator=True),
+    )
+    async def unset_stats_channel(self, ctx: discord.ApplicationContext):
+        await ctx.defer(ephemeral=True)
+
+        def _unset() -> str | None:
+            session = Session()
+            try:
+                config = session.query(GuildConfig).filter_by(guild_id=str(ctx.guild_id)).first()
+                if not config or not config.stats_channel_id:
+                    return None
+                old = config.stats_channel_id
+                config.stats_channel_id = None
+                session.commit()
+                return old
+            finally:
+                session.close()
+
+        old_channel = await asyncio.to_thread(_unset)
+        if old_channel is None:
+            await ctx.followup.send("ℹ️ No stats channel was set on this server.", ephemeral=True)
+        else:
+            await ctx.followup.send(
+                f"✅ Daily army stats disabled (was posting in <#{old_channel}>).", ephemeral=True
+            )
+
+    @discord.slash_command(
         name="stats_now",
         description="Post Legend League army stats now (bot owner only)",
         default_member_permissions=discord.Permissions(administrator=True),
