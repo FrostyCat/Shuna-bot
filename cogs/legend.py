@@ -977,7 +977,12 @@ class LegendCog(discord.Cog):
 
     @tasks.loop(minutes=30)
     async def update_legend_day_role_panels(self):
-        await self._refresh_panels()
+        # An uncaught exception stops a tasks.loop for good (it died this way on 2026-12-01).
+        try:
+            await self._refresh_panels()
+        except Exception:
+            import traceback
+            traceback.print_exc()
 
     @update_legend_day_role_panels.before_loop
     async def before_update_legend_day_role_panels(self):

@@ -6,6 +6,7 @@ import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
+import coc_api
 from db import Session, init_db
 from models import Player
 from helpers import fetch_player_attacks
@@ -22,6 +23,7 @@ class ShunaBot(commands.Bot):
         x_feed = self.get_cog("XFeedCog")
         if x_feed is not None and x_feed._http is not None and not x_feed._http.closed:
             await x_feed._http.close()
+        await coc_api.close_session()
         await super().close()
 
 

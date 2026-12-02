@@ -1,9 +1,11 @@
 import asyncio
 import os
+import time
 from zoneinfo import ZoneInfo
 from datetime import UTC, datetime, time as dt_time, timedelta
 
 import aiohttp
+from sqlalchemy import or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from coc_api import (
@@ -114,13 +116,17 @@ async def fetch_player_attacks(session, player):
                 continue
             if not b.get("opponentPlayerTag"):
                 continue
+            # battleTimestamp is part of the dedup key: without it every refetch would insert
+            # the battle again under a new now() timestamp, so skip such entries.
+            created_at = _parse_battle_time(b.get("battleTimestamp"))
+            if created_at is None:
+                continue
             is_attack = b.get("attack", False)
             stars = b.get("stars", 0)
             destruction = b.get("destructionPercentage", 0)
             trophies = calculate_trophies(stars, destruction)
             if not is_attack:
                 trophies = -trophies
-            created_at = _parse_coc_time(b.get("battleTimestamp")) or datetime.now(UTC)
             stmt = pg_insert(Attack).values(
                 player_id=player.id,
                 defender=b.get("opponentPlayerTag"),
@@ -132,7 +138,9 @@ async def fetch_player_attacks(session, player):
                 army_share_code=b.get("armyShareCode"),
                 battle_type=battle_type,
             ).on_conflict_do_nothing(
-                index_elements=["player_id", "defender", "stars", "destruction", "is_attack"]
+                # The API has no battle id; (player, time, opponent, side) identifies a battle.
+                # The old key without time dropped repeat results vs the same opponent.
+                index_elements=["player_id", "created_at", "defender", "is_attack"]
             )
             result = session.execute(stmt)
             count += result.rowcount
@@ -141,13 +149,17 @@ async def fetch_player_attacks(session, player):
     return await asyncio.get_running_loop().run_in_executor(None, _insert_all)
 
 
-def _parse_coc_time(s):
+def _parse_battle_time(s) -> datetime | None:
     if not s:
-        return datetime.now(UTC)
+        return None
     try:
         return datetime.strptime(s, "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=UTC)
-    except Exception:
-        return datetime.now(UTC)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_coc_time(s):
+    return _parse_battle_time(s) or datetime.now(UTC)
 
 
 def _insert_war_attack(session, clan_tag, attack, war_type, war_id, league=None, created_at=None) -> int:
@@ -266,7 +278,7 @@ async def add_player_to_db(tag: str, session, commit=True, fetch_attacks=True):
     return {"success": True, "name": name, "tag": tag_api, "added_attacks": added, "is_new": is_new}
 
 
-async def refresh_one_player(tag: str, sem: asyncio.Semaphore, sleep: float = 0.1,
+async def refresh_one_player(tag: str, sem: asyncio.Semaphore, sleep: float = 0.0,
                              own_tags: set[str] | frozenset = frozenset()):
     async with sem:
         session = Session()
@@ -294,38 +306,52 @@ async def refresh_one_player(tag: str, sem: asyncio.Semaphore, sleep: float = 0.
             print(f"Error for {tag}: {e}")
         finally:
             await asyncio.to_thread(session.close)
-        await asyncio.sleep(sleep)
+        if sleep:
+            await asyncio.sleep(sleep)
 
 
-async def refresh_all_players(concurrency: int = 10, sleep: float = 0.1):
-    session = Session()
-    try:
-        players = await asyncio.to_thread(session.query(Player).all)
-        tags = [p.tag for p in players]
-        own_tags = await asyncio.to_thread(load_own_player_tags, session)
-    finally:
-        await asyncio.to_thread(session.close)
+async def refresh_all_players(concurrency: int = 10, sleep: float = 0.0, priority_only: bool = False,
+                              run_while: asyncio.Event | None = None):
+    """Refresh profiles (and battlelogs where needed). Request pacing comes from the
+    rate limiter in coc_api. priority_only = Legend I players + our own players only.
+    run_while: if given, each player waits until the event is set (lets a running
+    full refresh pause while the pre-reset sweep has the whole request budget)."""
+    label = "refresh_players:priority" if priority_only else "refresh_players"
 
+    def _load():
+        session = Session()
+        try:
+            own = load_own_player_tags(session)
+            q = session.query(Player.tag)
+            if priority_only:
+                q = q.filter(or_(Player.league_tier.in_(LEGEND_I_TIERS), Player.tag.in_(own)))
+            return [t for (t,) in q.all()], own
+        finally:
+            session.close()
+
+    tags, own_tags = await asyncio.to_thread(_load)
     sem = asyncio.Semaphore(concurrency)
-    print(f"[refresh_players] starting {len(tags)} players ({len(own_tags)} own)")
-    import time
+    print(f"[{label}] starting {len(tags)} players ({len(own_tags)} own)")
     t0 = time.monotonic()
-    await asyncio.gather(*[refresh_one_player(tag, sem, sleep, own_tags) for tag in tags])
-    print(f"[refresh_players] done in {time.monotonic() - t0:.1f}s")
+
+    async def _one(tag):
+        if run_while is not None:
+            await run_while.wait()
+        await refresh_one_player(tag, sem, sleep, own_tags)
+
+    await asyncio.gather(*[_one(tag) for tag in tags])
+    print(f"[{label}] done in {time.monotonic() - t0:.1f}s")
 
 
 async def snapshot_ranks():
     def _do_snapshot():
         session = Session()
         try:
-            players = session.query(Player).filter(Player.current_rank.isnot(None)).all()
-            batch_size = 500
-            for i in range(0, len(players), batch_size):
-                batch = players[i:i + batch_size]
-                for p in batch:
-                    p.initial_rank = p.current_rank
-                session.commit()
-            return len(players)
+            count = (session.query(Player)
+                     .filter(Player.current_rank.isnot(None))
+                     .update({Player.initial_rank: Player.current_rank}, synchronize_session=False))
+            session.commit()
+            return count
         finally:
             session.close()
 
@@ -342,6 +368,8 @@ async def refresh_all_clans():
         await asyncio.to_thread(session.close)
         return
 
+    print(f"[refresh_clans] starting {len(clans)} clans")
+    t0 = time.monotonic()
     for clan in clans:
         try:
             members = await get_clan_members(clan.tag)
@@ -357,6 +385,7 @@ async def refresh_all_clans():
 
     await asyncio.to_thread(session.commit)
     await asyncio.to_thread(session.close)
+    print(f"[refresh_clans] done in {time.monotonic() - t0:.1f}s")
 
 
 async def refresh_all_wars():
@@ -366,6 +395,8 @@ async def refresh_all_wars():
     finally:
         await asyncio.to_thread(session.close)
 
+    print(f"[refresh_wars] starting {len(clan_tags)} clans")
+    t0 = time.monotonic()
     for tag in clan_tags:
         session = Session()
         try:
@@ -379,6 +410,7 @@ async def refresh_all_wars():
         finally:
             await asyncio.to_thread(session.close)
         await asyncio.sleep(1.0)
+    print(f"[refresh_wars] done in {time.monotonic() - t0:.1f}s")
 
 
 async def sync_top_clans() -> int:

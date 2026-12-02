@@ -50,7 +50,8 @@ class Attack(Base):
     player = relationship("Player", back_populates="attacks")
 
     __table_args__ = (
-        UniqueConstraint("player_id", "defender", "stars", "destruction", "is_attack", name="uq_attack"),
+        # The API has no battle id; battleTimestamp makes repeat results vs one opponent distinct.
+        UniqueConstraint("player_id", "created_at", "defender", "is_attack", name="uq_attack_battle"),
     )
 
 
