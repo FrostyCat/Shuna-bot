@@ -150,80 +150,36 @@ class Embeds(commands.Cog):
             timestamp=datetime.utcnow(),
         )
         embed.add_field(
-            name="🖼️ Embeds",
+            name="🏆 Legend League",
             value=(
-                "`/embed send` — send a custom embed\n"
-                "`/embed edit` — edit an existing embed"
+                "`/legend_day` — legend day card for a player\n"
+                "`/legend_day_user` — all linked accounts of a user\n"
+                "`/legend_day_role` — accounts of members with a role\n"
+                "`/legend_day_clan` — all members of a clan\n"
+                "`/legend_stats_clan` / `/legend_stats_role` — 3⭐ hit rate"
             ),
             inline=False,
         )
         embed.add_field(
-            name="ℹ️ Info",
+            name="⚔️ Armies & CWL",
             value=(
-                "`/help` — this message\n"
-                "`/serverinfo` — server information\n"
-                "`/userinfo [user]` — user information\n"
-                "`/botinfo` — bot information"
+                "`/army` — army composition from a CoC army link\n"
+                "`/army_stats` — most used armies in Legend League\n"
+                "`/cwl_check` — who got 21 stars in CWL"
             ),
             inline=False,
         )
-        if ctx.guild.icon:
+        embed.add_field(
+            name="👤 Accounts",
+            value=(
+                "`/verify` — link and verify your CoC account\n"
+                "`/profile` — accounts linked to a user\n"
+                "`/player` — player profile"
+            ),
+            inline=False,
+        )
+        if ctx.guild and ctx.guild.icon:
             embed.set_footer(text=ctx.guild.name, icon_url=ctx.guild.icon.url)
-        await ctx.respond(embed=embed)
-
-    @discord.slash_command(name="serverinfo", description="Shows server information")
-    async def serverinfo(self, ctx: discord.ApplicationContext):
-        g = ctx.guild
-        embed = discord.Embed(
-            title=f"📊 {g.name}",
-            color=discord.Color.blurple(),
-            timestamp=datetime.utcnow(),
-        )
-        if g.icon:
-            embed.set_thumbnail(url=g.icon.url)
-        embed.add_field(name="👑 Owner", value=g.owner.mention, inline=True)
-        embed.add_field(name="👥 Members", value=g.member_count, inline=True)
-        embed.add_field(name="📅 Created", value=f"<t:{int(g.created_at.timestamp())}:D>", inline=True)
-        embed.add_field(name="💬 Channels", value=len(g.channels), inline=True)
-        embed.add_field(name="🎭 Roles", value=len(g.roles), inline=True)
-        embed.add_field(name="😀 Emojis", value=len(g.emojis), inline=True)
-        embed.set_footer(text=f"ID: {g.id}")
-        await ctx.respond(embed=embed)
-
-    @discord.slash_command(name="userinfo", description="Shows information about a user")
-    async def userinfo(
-        self,
-        ctx: discord.ApplicationContext,
-        user: discord.Option(discord.Member, "User (default: yourself)", required=False, default=None),
-    ):
-        user = user or ctx.author
-        roles = [r.mention for r in reversed(user.roles) if r != ctx.guild.default_role]
-        color = user.color if user.color != discord.Color.default() else discord.Color.blurple()
-        embed = discord.Embed(title=f"👤 {user}", color=color, timestamp=datetime.utcnow())
-        embed.set_thumbnail(url=user.display_avatar.url)
-        embed.add_field(name="📛 Nickname", value=user.display_name, inline=True)
-        embed.add_field(name="🤖 Bot", value="Yes" if user.bot else "No", inline=True)
-        embed.add_field(name="📅 Discord since", value=f"<t:{int(user.created_at.timestamp())}:D>", inline=True)
-        embed.add_field(name="📥 Joined", value=f"<t:{int(user.joined_at.timestamp())}:D>", inline=True)
-        role_text = " ".join(roles[:10]) + ("…" if len(roles) > 10 else "") if roles else "None"
-        embed.add_field(name=f"🎭 Roles ({len(roles)})", value=role_text, inline=False)
-        embed.set_footer(text=f"ID: {user.id}")
-        await ctx.respond(embed=embed)
-
-    @discord.slash_command(name="botinfo", description="Shows bot information")
-    async def botinfo(self, ctx: discord.ApplicationContext):
-        bot = self.bot
-        embed = discord.Embed(
-            title=f"🤖 {bot.user.name}",
-            color=discord.Color.blurple(),
-            timestamp=datetime.utcnow(),
-        )
-        embed.set_thumbnail(url=bot.user.display_avatar.url)
-        embed.add_field(name="📚 Library", value="py-cord", inline=True)
-        embed.add_field(name="🖥️ Servers", value=len(bot.guilds), inline=True)
-        embed.add_field(name="👥 Users", value=sum(g.member_count for g in bot.guilds), inline=True)
-        embed.add_field(name="📡 Ping", value=f"{round(bot.latency * 1000)}ms", inline=True)
-        embed.set_footer(text=f"ID: {bot.user.id}")
         await ctx.respond(embed=embed)
 
 

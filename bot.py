@@ -40,7 +40,6 @@ COGS = [
     "cogs.link",
     "cogs.player",
     "cogs.army",
-    "cogs.tasks",
     "cogs.embeds",
     "cogs.config",
     "cogs.cwl_signup",
