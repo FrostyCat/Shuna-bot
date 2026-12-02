@@ -125,11 +125,20 @@ async def get_player_profile(tag: str) -> dict | None:
     return await _get(f"{BASE_URL}/players/{tag}")
 
 
+async def get_player_status(tag) -> tuple[int, tuple | None]:
+    """(http_status, get_player tuple). Lets callers tell a deleted/banned tag (404)
+    from a transient failure."""
+    status, data = await _request("GET", f"{BASE_URL}/players/{tag.replace('#', '%23')}")
+    return status, (_player_tuple(data) if data else None)
+
+
 async def get_player(tag):
     tag = tag.replace("#", "%23")
     data = await _get(f"{BASE_URL}/players/{tag}")
-    if not data:
-        return None
+    return _player_tuple(data) if data else None
+
+
+def _player_tuple(data: dict):
     current_season = data.get("legendStatistics", {}).get("currentSeason", {})
     season_trophies = current_season.get("trophies")
     rank = current_season.get("rank")
@@ -163,14 +172,22 @@ async def get_clan_members(tag):
     data = await _get(f"{BASE_URL}/clans/{tag}/members")
     return data["items"] if data else []
 
+async def get_current_war_status(clan_tag: str) -> tuple[int, dict | None]:
+    """403 = the clan's war log is private."""
+    return await _request("GET", f"{BASE_URL}/clans/{clan_tag.replace('#', '%23')}/currentwar")
+
+
 async def get_current_war(clan_tag: str) -> dict | None:
-    clan_tag = clan_tag.replace("#", "%23")
-    return await _get(f"{BASE_URL}/clans/{clan_tag}/currentwar")
+    return (await get_current_war_status(clan_tag))[1]
+
+
+async def get_cwl_group_status(clan_tag: str) -> tuple[int, dict | None]:
+    """404 = the clan is not in a CWL group right now."""
+    return await _request("GET", f"{BASE_URL}/clans/{clan_tag.replace('#', '%23')}/currentwar/leaguegroup")
 
 
 async def get_cwl_group(clan_tag: str) -> dict | None:
-    clan_tag = clan_tag.replace("#", "%23")
-    return await _get(f"{BASE_URL}/clans/{clan_tag}/currentwar/leaguegroup")
+    return (await get_cwl_group_status(clan_tag))[1]
 
 
 async def get_cwl_war(war_tag: str) -> dict | None:

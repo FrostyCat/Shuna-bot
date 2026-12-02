@@ -27,6 +27,8 @@ _MIGRATIONS = [
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS season_trophies INTEGER",
     "ALTER TABLE attacks ADD COLUMN IF NOT EXISTS army_share_code VARCHAR",
     "ALTER TABLE attacks ADD COLUMN IF NOT EXISTS battle_type VARCHAR",
+    "ALTER TABLE attacks ADD COLUMN IF NOT EXISTS opponent_name VARCHAR",
+    "ALTER TABLE players ADD COLUMN IF NOT EXISTS not_found_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE guild_configs ADD COLUMN IF NOT EXISTS stats_channel_id VARCHAR",
     "ALTER TABLE guild_configs ADD COLUMN IF NOT EXISTS notify_webhook_url VARCHAR",
 ]

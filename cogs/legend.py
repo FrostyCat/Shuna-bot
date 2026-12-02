@@ -1,4 +1,5 @@
 import asyncio
+import time
 import traceback
 from datetime import UTC, datetime, timedelta
 
@@ -51,19 +52,23 @@ async def render_legend_day_for_tag(
         tag = "#" + tag
 
     player = session.query(Player).filter_by(tag=tag).first()
+    just_added = False
     if not player:
+        # add_player_to_db already pulls the battlelog for a new player
         result = await add_player_to_db(tag, session)
         if not result["success"]:
             session.close()
             return None, None, None, "❌ " + result["error"]
         player = session.query(Player).filter_by(tag=result["tag"]).first()
+        just_added = True
 
-    try:
-        await fetch_player_attacks(session, player)
-        await asyncio.get_running_loop().run_in_executor(None, session.commit)
-    except Exception as e:
-        print(f"[legend_day] fetch failed for {player.tag}: {e}")
-        await asyncio.get_running_loop().run_in_executor(None, session.rollback)
+    if not just_added:
+        try:
+            await fetch_player_attacks(session, player)
+            await asyncio.get_running_loop().run_in_executor(None, session.commit)
+        except Exception as e:
+            print(f"[legend_day] fetch failed for {player.tag}: {e}")
+            await asyncio.get_running_loop().run_in_executor(None, session.rollback)
 
     if is_first_day(player):
         embed = build_first_day_embed(player)
@@ -215,15 +220,46 @@ async def _live_stats(player) -> tuple[int | None, int | None]:
     return player.season_trophies, None
 
 
-async def _fetch_opponent_names(tags: list[str]) -> dict[str, str]:
-    unique_tags = list(dict.fromkeys(tags))
-    if not unique_tags:
-        return {}
-    results = await asyncio.gather(*[get_player_profile(t) for t in unique_tags], return_exceptions=True)
-    names = {}
-    for tag, result in zip(unique_tags, results):
-        if isinstance(result, dict) and result.get("name"):
-            names[tag] = result["name"]
+_NAME_CACHE_TTL = 3600.0
+_name_cache: dict[str, tuple[float, str]] = {}   # tag -> (monotonic time, name)
+_name_fetch_sem = asyncio.Semaphore(4)
+
+
+async def _api_name(tag: str) -> str | None:
+    async with _name_fetch_sem:
+        data = await get_player_profile(tag)
+    return data.get("name") if isinstance(data, dict) else None
+
+
+async def _fetch_opponent_names(session, rows) -> dict[str, str]:
+    """Opponent names for battle rows: stored opponent_name (battlelog), then the players
+    table, then a short-lived cache, and only then the API (bounded concurrency).
+    Previously every render/navigation click made one /players call per opponent."""
+    names: dict[str, str] = {}
+    for r in rows:
+        if r.opponent_name:
+            names.setdefault(r.defender, r.opponent_name)
+    missing = list(dict.fromkeys(r.defender for r in rows if r.defender not in names))
+    if missing:
+        for tag, name in session.query(Player.tag, Player.name).filter(Player.tag.in_(missing)):
+            if name:
+                names[tag] = name
+    now = time.monotonic()
+    to_fetch = []
+    for tag in missing:
+        if tag in names:
+            continue
+        cached = _name_cache.get(tag)
+        if cached and now - cached[0] < _NAME_CACHE_TTL:
+            names[tag] = cached[1]
+        else:
+            to_fetch.append(tag)
+    if to_fetch:
+        results = await asyncio.gather(*[_api_name(t) for t in to_fetch], return_exceptions=True)
+        for tag, name in zip(to_fetch, results):
+            if isinstance(name, str) and name:
+                names[tag] = name
+                _name_cache[tag] = (now, name)
     return names
 
 
@@ -270,7 +306,7 @@ async def build_legend_embed(player, session, day_offset: int, season_trophies=N
         rank = initial_rank = None
 
     day_label = _day_label(day_offset)
-    opponent_names = await _fetch_opponent_names([a.defender for a in attacks] + [d.defender for d in defenses])
+    opponent_names = await _fetch_opponent_names(session, list(attacks) + list(defenses))
 
     tracked_str = None
     if player.tracked_since:

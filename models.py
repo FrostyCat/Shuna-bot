@@ -28,6 +28,8 @@ class Player(Base):
     season_trophies = Column(Integer, nullable=True)
     is_verified = Column(Boolean, default=False, nullable=False, server_default="false")
     verified_at = Column(DateTime, nullable=True)
+    # Consecutive 404s from /players (deleted or banned account); reset on success.
+    not_found_count = Column(Integer, default=0, nullable=False, server_default="0")
 
     attacks = relationship("Attack", back_populates="player")
     discord_user = relationship("DiscordUser", back_populates="players")
@@ -46,6 +48,8 @@ class Attack(Base):
     army_share_code = Column(String, nullable=True)
     # "legend" (Legend League I) or "ranked" (Legend League II/III); NULL = legend (rows before 2026-12-01)
     battle_type = Column(String, nullable=True)
+    # opponentName from the battlelog (NULL for rows stored before 2026-12-02)
+    opponent_name = Column(String, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(UTC))
     player = relationship("Player", back_populates="attacks")
 
