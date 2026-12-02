@@ -145,15 +145,20 @@ def _battle_rows(player_id: int, battles: list[dict]) -> list[dict]:
 
 
 def _insert_attack_rows(session, rows: list[dict]) -> int:
-    """One multi-row INSERT per battlelog instead of one statement per battle."""
+    """One multi-row INSERT per battlelog instead of one statement per battle.
+    Returns the number of NEW battles. An existing row without opponent_name (stored
+    before that column existed) gets the name filled in once; nothing else is touched."""
     if not rows:
         return 0
-    stmt = pg_insert(Attack).values(rows).on_conflict_do_nothing(
+    stmt = pg_insert(Attack).values(rows)
+    stmt = stmt.on_conflict_do_update(
         # The API has no battle id; (player, time, opponent, side) identifies a battle.
         # The old key without time dropped repeat results vs the same opponent.
-        index_elements=["player_id", "created_at", "defender", "is_attack"]
-    )
-    return session.execute(stmt).rowcount
+        index_elements=["player_id", "created_at", "defender", "is_attack"],
+        set_={"opponent_name": stmt.excluded.opponent_name},
+        where=Attack.opponent_name.is_(None) & stmt.excluded.opponent_name.isnot(None),
+    ).returning(literal_column("(xmax = 0)"))
+    return sum(1 for (inserted,) in session.execute(stmt) if inserted)
 
 
 async def fetch_player_attacks(session, player):
