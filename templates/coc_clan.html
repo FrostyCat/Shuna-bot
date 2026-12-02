@@ -267,7 +267,7 @@
                   </div>
                 {% else %}
                   <button class="btn-link-discord"
-                          onclick="openLinkModal('{{ s.tag }}', '{{ s.name | replace("'", "\\'") }}')">
+                          onclick='openLinkModal({{ s.tag | tojson }}, {{ s.name | tojson }})'>
                     + Link Discord
                   </button>
                 {% endif %}

@@ -1,14 +1,25 @@
 [Unit]
-Description=Shuna Bot web dashboard (Flask via gunicorn)
-After=network.target
+Description=Shuna Bot web dashboard (Flask via gunicorn, behind Cloudflare Tunnel)
+After=network-online.target postgresql.service
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=ubuntu
-WorkingDirectory=/home/ubuntu/Shuna-bot
-ExecStart=/home/ubuntu/Shuna-bot/venv/bin/gunicorn -w 1 -b 127.0.0.1:5000 web:app
+User=root
+WorkingDirectory=/root/Shuna-bot
+Environment=PYTHONUNBUFFERED=1
+# Bound to localhost only: the public reaches it solely through cloudflared.
+ExecStart=/root/Shuna-bot/venv/bin/gunicorn --workers 2 --threads 4 --worker-class gthread \
+    --timeout 60 --bind 127.0.0.1:5000 --access-logfile - web:app
 Restart=on-failure
 RestartSec=5
+# Hardening: the app never writes to disk (sessions are cookies, data goes to Postgres).
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
 
 [Install]
 WantedBy=multi-user.target

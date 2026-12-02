@@ -286,7 +286,7 @@
                       onclick="setCategory({{ gc.id }}, 'other', this)"
                       title="Move to Others">⚔ War</button>
               <form method="post" action="/dashboard/{{ guild.id }}/coc/{{ gc.id }}/remove"
-                    onsubmit="return confirm('Remove {{ gc.clan_name or gc.clan_tag }}?');" style="margin:0;">
+                    onsubmit='return confirm({{ ("Remove " ~ (gc.clan_name or gc.clan_tag) ~ "?") | tojson }});' style="margin:0;">
                 <button type="submit" class="btn btn-danger btn-sm">Remove</button>
               </form>
             </div>
@@ -319,7 +319,7 @@
                       onclick="setCategory({{ gc.id }}, 'war', this)"
                       title="Move to War Clans">📦 Other</button>
               <form method="post" action="/dashboard/{{ guild.id }}/coc/{{ gc.id }}/remove"
-                    onsubmit="return confirm('Remove {{ gc.clan_name or gc.clan_tag }}?');" style="margin:0;">
+                    onsubmit='return confirm({{ ("Remove " ~ (gc.clan_name or gc.clan_tag) ~ "?") | tojson }});' style="margin:0;">
                 <button type="submit" class="btn btn-danger btn-sm">Remove</button>
               </form>
             </div>
@@ -367,8 +367,13 @@
     if (!items.length) { acList.style.display = "none"; return; }
     items.forEach((c) => {
       const li = document.createElement("li");
-      li.innerHTML = `<div class="ac-clan-name">${c.name}</div>
-                      <div class="ac-clan-meta">${c.tag} · ${c.members} members</div>`;
+      const nameEl = document.createElement("div");
+      nameEl.className = "ac-clan-name";
+      nameEl.textContent = c.name;
+      const metaEl = document.createElement("div");
+      metaEl.className = "ac-clan-meta";
+      metaEl.textContent = `${c.tag} · ${c.members} members`;
+      li.append(nameEl, metaEl);
       li.addEventListener("mousedown", () => selectClan(c));
       acList.appendChild(li);
     });

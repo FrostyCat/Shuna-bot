@@ -299,6 +299,7 @@
       <img src="https://cdn.discordapp.com/avatars/{{ user.id }}/{{ user.avatar }}.png" alt="" />
     {% endif %}
     <span>{{ user.username }}</span>
+    {% if is_bot_owner %}<a href="/admin">Admin</a>{% endif %}
     <a href="/logout">Logout</a>
   </div>
   {% endif %}

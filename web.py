@@ -1,13 +1,16 @@
 import asyncio
 import os
+import re
 import time
 import secrets
 import threading
 from datetime import datetime, timedelta, UTC
+from urllib.parse import urlencode, urlparse
 
-import requests
+import requests as _requests
 from dotenv import load_dotenv
 from flask import Flask, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from sqlalchemy import and_, or_, func
 from db import Session as DBSession
@@ -19,11 +22,110 @@ load_dotenv()
 app = Flask(__name__)
 app.secret_key = os.getenv("FLASK_SECRET_KEY")
 
+WEB_URL = os.getenv("WEB_URL", "")
+# Behind Cloudflare Tunnel: TLS ends at Cloudflare, cloudflared forwards plain HTTP and
+# sets X-Forwarded-For / X-Forwarded-Proto. Trust exactly one proxy hop.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    # Lax: the cookie is not sent on cross-site POSTs (first line of CSRF defence).
+    SESSION_COOKIE_SAMESITE="Lax",
+    # Secure only when served over https, so local http dev still works.
+    SESSION_COOKIE_SECURE=WEB_URL.startswith("https://"),
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+)
+
 DISCORD_CLIENT_ID = os.getenv("DISCORD_CLIENT_ID")
 DISCORD_CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET")
 DISCORD_REDIRECT_URI = os.getenv("DISCORD_REDIRECT_URI", "https://shuna-bot.com/callback")
 DISCORD_API = "https://discord.com/api/v10"
 BOT_TOKEN = os.getenv("DISCORD_TOKEN")
+
+HTTP_TIMEOUT = 10
+
+
+class _TimeoutRequests:
+    """`requests` with a default timeout, so a hung Discord/CoC call can't pin a gunicorn worker."""
+    utils = _requests.utils
+
+    def __getattr__(self, method):
+        fn = getattr(_requests, method)
+
+        def call(*args, **kwargs):
+            kwargs.setdefault("timeout", HTTP_TIMEOUT)
+            return fn(*args, **kwargs)
+        return call
+
+
+requests = _TimeoutRequests()
+
+PLAYER_TAG_RE = re.compile(r"^#[0289PYLQGRJCUV]{3,12}$")
+SNOWFLAKE_RE = re.compile(r"^\d{15,21}$")
+
+
+@app.before_request
+def _csrf_origin_check():
+    """Reject state-changing requests that did not come from our own pages.
+
+    Browsers always send Origin on cross-origin POSTs (form or fetch) and an attacker page cannot
+    forge it, so Origin (or Referer as a fallback) must match the host we are served on.
+    """
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    source = request.headers.get("Origin") or request.headers.get("Referer")
+    if not source or urlparse(source).netloc != request.host:
+        abort(403)
+    return None
+
+
+# ── Small in-process rate limiter (per user, per bucket) ───────────────────────
+_rate_hits: dict[tuple, list[float]] = {}
+_rate_lock = threading.Lock()
+
+
+def rate_limited(bucket: str, limit: int, window: float) -> bool:
+    """True if the current user (or IP when logged out) exceeded `limit` hits per `window` s."""
+    who = session.get("user", {}).get("id") or request.remote_addr or "?"
+    key = (bucket, who)
+    now = time.monotonic()
+    with _rate_lock:
+        hits = [t for t in _rate_hits.get(key, []) if now - t < window]
+        if len(hits) >= limit:
+            _rate_hits[key] = hits
+            return True
+        hits.append(now)
+        _rate_hits[key] = hits
+        if len(_rate_hits) > 5000:   # drop stale keys now and then
+            for k in [k for k, v in _rate_hits.items() if not v or now - v[-1] > 3600]:
+                _rate_hits.pop(k, None)
+    return False
+
+
+@app.before_request
+def _rate_limit_writes():
+    if request.method == "POST" and rate_limited("post", 60, 60):
+        abort(429)
+    return None
+
+
+# Per-guild cache of Discord lookups made with the bot token (roles/channels/members):
+# every dashboard page used to hit Discord uncached, sharing rate limits with the bot itself.
+_GUILD_CACHE_TTL = 120
+_guild_api_cache: dict[tuple, tuple[float, list]] = {}
+_guild_api_lock = threading.Lock()
+
+
+def _cached_guild_call(kind: str, guild_id: str, fetch):
+    key = (kind, guild_id)
+    with _guild_api_lock:
+        hit = _guild_api_cache.get(key)
+        if hit and time.time() - hit[0] < _GUILD_CACHE_TTL:
+            return hit[1]
+    value = fetch()
+    if value:   # don't cache failures
+        with _guild_api_lock:
+            _guild_api_cache[key] = (time.time(), value)
+    return value
 
 ADMINISTRATOR = 0x8
 
@@ -64,35 +166,41 @@ def bot_guild_ids() -> set:
 
 
 def guild_roles(guild_id: str) -> list:
-    r = requests.get(f"{DISCORD_API}/guilds/{guild_id}/roles",
-                     headers={"Authorization": f"Bot {BOT_TOKEN}"})
-    if not r.ok:
-        return []
-    return sorted([ro for ro in r.json() if ro["name"] != "@everyone"],
-                  key=lambda ro: -ro["position"])
+    def fetch():
+        r = requests.get(f"{DISCORD_API}/guilds/{guild_id}/roles",
+                         headers={"Authorization": f"Bot {BOT_TOKEN}"})
+        if not r.ok:
+            return []
+        return sorted([ro for ro in r.json() if ro["name"] != "@everyone"],
+                      key=lambda ro: -ro["position"])
+    return _cached_guild_call("roles", guild_id, fetch)
 
 
 def guild_members(guild_id: str) -> list:
-    r = requests.get(f"{DISCORD_API}/guilds/{guild_id}/members",
-                     params={"limit": 1000},
-                     headers={"Authorization": f"Bot {BOT_TOKEN}"})
-    if not r.ok:
-        return []
-    return sorted(
-        [{"id": m["user"]["id"],
-          "username": m["nick"] or m["user"]["username"],
-          "roles": m.get("roles", [])}
-         for m in r.json() if not m["user"].get("bot")],
-        key=lambda u: u["username"].lower()
-    )
+    def fetch():
+        r = requests.get(f"{DISCORD_API}/guilds/{guild_id}/members",
+                         params={"limit": 1000},
+                         headers={"Authorization": f"Bot {BOT_TOKEN}"})
+        if not r.ok:
+            return []
+        return sorted(
+            [{"id": m["user"]["id"],
+              "username": m["nick"] or m["user"]["username"],
+              "roles": m.get("roles", [])}
+             for m in r.json() if not m["user"].get("bot")],
+            key=lambda u: u["username"].lower()
+        )
+    return _cached_guild_call("members", guild_id, fetch)
 
 
 def guild_text_channels(guild_id: str) -> list:
-    r = requests.get(f"{DISCORD_API}/guilds/{guild_id}/channels",
-                     headers={"Authorization": f"Bot {BOT_TOKEN}"})
-    if not r.ok:
-        return []
-    return sorted([c for c in r.json() if c["type"] == 0], key=lambda c: c["position"])
+    def fetch():
+        r = requests.get(f"{DISCORD_API}/guilds/{guild_id}/channels",
+                         headers={"Authorization": f"Bot {BOT_TOKEN}"})
+        if not r.ok:
+            return []
+        return sorted([c for c in r.json() if c["type"] == 0], key=lambda c: c["position"])
+    return _cached_guild_call("channels", guild_id, fetch)
 
 
 def guild_icon_url(guild: dict) -> str | None:
@@ -129,13 +237,23 @@ def require_guild(guild_id: str):
         if cached:
             return cached["guild"], None
         return None, abort(503)
-    guild = next((g for g in user_guilds if g["id"] == guild_id and (int(g["permissions"]) & ADMINISTRATOR)), None)
-    if not guild:
+    match = next((g for g in user_guilds if g["id"] == guild_id and (int(g["permissions"]) & ADMINISTRATOR)), None)
+    if not match:
         return None, abort(403)
-    guild["icon_url"] = guild_icon_url(guild)
+    # Keep only what templates use: the session lives in a cookie (4 KB limit).
+    guild = {"id": match["id"], "name": match["name"], "icon": match.get("icon"),
+             "icon_url": guild_icon_url(match)}
+    for k in [k for k in session if k.startswith("guild_cache_") and k != cache_key]:
+        session.pop(k, None)
     session[cache_key] = {"guild": guild, "ts": time.time()}
     session.modified = True
     return guild, None
+
+
+from web_admin import admin_bp  # noqa: E402  (registered after `app` is configured)
+
+app.config["BOT_GUILD_IDS"] = bot_guild_ids
+app.register_blueprint(admin_bp)
 
 
 @app.route("/")
@@ -157,36 +275,46 @@ def privacy_policy():
 
 @app.route("/login")
 def login():
+    if rate_limited("login", 10, 60):
+        abort(429)
     state = secrets.token_hex(16)
     session["oauth_state"] = state
-    params = "&".join([
-        f"client_id={DISCORD_CLIENT_ID}",
-        f"redirect_uri={DISCORD_REDIRECT_URI}",
-        "response_type=code",
-        "scope=identify%20guilds",
-        f"state={state}",
-    ])
+    params = urlencode({
+        "client_id": DISCORD_CLIENT_ID,
+        "redirect_uri": DISCORD_REDIRECT_URI,
+        "response_type": "code",
+        "scope": "identify guilds",
+        "state": state,
+    })
     return redirect(f"https://discord.com/oauth2/authorize?{params}")
 
 
 @app.route("/callback")
 def callback():
+    if rate_limited("login", 10, 60):
+        abort(429)
     if request.args.get("error"):
         return redirect(url_for("index"))
-    if request.args.get("state") != session.pop("oauth_state", None):
+    expected = session.pop("oauth_state", None)
+    if not expected or not secrets.compare_digest(request.args.get("state", ""), expected):
         abort(403)
     token_resp = requests.post(f"{DISCORD_API}/oauth2/token", data={
         "client_id": DISCORD_CLIENT_ID,
         "client_secret": DISCORD_CLIENT_SECRET,
         "grant_type": "authorization_code",
-        "code": request.args.get("code"),
+        "code": request.args.get("code", ""),
         "redirect_uri": DISCORD_REDIRECT_URI,
     })
-    access_token = token_resp.json().get("access_token")
+    access_token = token_resp.json().get("access_token") if token_resp.ok else None
     if not access_token:
         return redirect(url_for("index"))
     headers = {"Authorization": f"Bearer {access_token}"}
-    user = requests.get(f"{DISCORD_API}/users/@me", headers=headers).json()
+    user_resp = requests.get(f"{DISCORD_API}/users/@me", headers=headers)
+    if not user_resp.ok:
+        return redirect(url_for("index"))
+    user = user_resp.json()
+    session.clear()   # no state from before the login survives (session fixation)
+    session.permanent = True
     session["user"] = {"id": user["id"], "username": user["username"], "avatar": user.get("avatar")}
     session["access_token"] = access_token
     return redirect(url_for("guilds"))
@@ -197,7 +325,14 @@ def guilds():
     if "user" not in session:
         return redirect(url_for("index"))
     headers = {"Authorization": f"Bearer {session['access_token']}"}
-    user_guilds = requests.get(f"{DISCORD_API}/users/@me/guilds", headers=headers).json()
+    resp = requests.get(f"{DISCORD_API}/users/@me/guilds", headers=headers)
+    if resp.status_code == 401:
+        session.clear()
+        return redirect(url_for("index"))
+    user_guilds = resp.json() if resp.ok else None
+    if not isinstance(user_guilds, list):
+        flash("Discord is rate-limiting us right now. Try again in a moment.", "danger")
+        user_guilds = []
     bot_ids = bot_guild_ids()
     manageable = [g for g in user_guilds if (int(g["permissions"]) & ADMINISTRATOR) and g["id"] in bot_ids]
     for g in manageable:
@@ -229,8 +364,16 @@ def settings(guild_id):
         if not config:
             config = GuildConfig(guild_id=guild_id)
             db.add(config)
-        config.clan_member_role_id = request.form.get("clan_member_role_id") or None
-        config.log_channel_id = request.form.get("log_channel_id") or None
+        role_id = request.form.get("clan_member_role_id") or None
+        channel_id = request.form.get("log_channel_id") or None
+        # Only IDs that belong to this guild: the bot would otherwise act on another server's objects.
+        if (role_id and role_id not in {r["id"] for r in roles}) or \
+           (channel_id and channel_id not in {c["id"] for c in channels}):
+            db.close()
+            flash("That role or channel is not in this server.", "danger")
+            return redirect(url_for("settings", guild_id=guild_id))
+        config.clan_member_role_id = role_id
+        config.log_channel_id = channel_id
         db.commit()
         db.close()
         flash("Settings saved!", "success")
@@ -261,12 +404,16 @@ def coc_set_role(guild_id):
     guild, err = require_guild(guild_id)
     if err:
         return err
+    role_id = request.form.get("role_id") or None
+    if role_id and role_id not in {r["id"] for r in guild_roles(guild_id)}:
+        flash("That role is not in this server.", "danger")
+        return redirect(url_for("coc_manager", guild_id=guild_id))
     db = DBSession()
     config = db.query(GuildConfig).filter_by(guild_id=guild_id).first()
     if not config:
         config = GuildConfig(guild_id=guild_id)
         db.add(config)
-    config.clan_member_role_id = request.form.get("role_id") or None
+    config.clan_member_role_id = role_id
     db.commit()
     db.close()
     flash("Clan member role saved!", "success")
@@ -511,8 +658,8 @@ def coc_members_assign(guild_id):
     player_tag = data.get("player_tag", "").strip()
     gc_id_raw  = data.get("gc_id")
 
-    if not player_tag:
-        return jsonify({"error": "missing player_tag"}), 400
+    if not PLAYER_TAG_RE.match(player_tag):
+        return jsonify({"error": "invalid player_tag"}), 400
 
     db = DBSession()
     guild_clan_ids = [
@@ -525,8 +672,17 @@ def coc_members_assign(guild_id):
     ).delete(synchronize_session=False)
 
     if gc_id_raw:
-        gc_id = int(gc_id_raw)
+        try:
+            gc_id = int(gc_id_raw)
+        except (TypeError, ValueError):
+            gc_id = None
         if gc_id in guild_clan_ids:
+            # The members page only lists accounts linked to members of this server; anything
+            # else would let a server put strangers in its roster (and then re-link them).
+            if not _linked_to_guild_member(db, guild_id, player_tag):
+                db.rollback()
+                db.close()
+                return jsonify({"error": "player is not linked to a member of this server"}), 403
             if not db.query(Player).filter_by(tag=player_tag).first():
                 db.add(Player(tag=player_tag, name=player_tag))
             db.add(ClanMember(guild_clan_id=gc_id, player_tag=player_tag))
@@ -845,6 +1001,10 @@ def coc_cwl_signup_send(guild_id):
     if not channel_id:
         flash("Select a channel.", "danger")
         return redirect(url_for("coc_cwl_signup", guild_id=guild_id))
+    # The bot posts there with its own token: the channel must belong to this guild.
+    if channel_id not in {c["id"] for c in guild_text_channels(guild_id)}:
+        flash("That channel is not in this server.", "danger")
+        return redirect(url_for("coc_cwl_signup", guild_id=guild_id))
 
     now = datetime.now(UTC)
     season = f"{now.year}-{now.month:02d}"
@@ -857,8 +1017,9 @@ def coc_cwl_signup_send(guild_id):
         flash("Maximum 5 sign-up posts per season.", "danger")
         return redirect(url_for("coc_cwl_signup", guild_id=guild_id))
 
-    embed_title = (request.form.get("embed_title") or f"CWL Roster Sign Up — {season_label}").strip()
-    embed_description = (request.form.get("embed_description") or "").strip()
+    # Discord limits: title 256, description 4096 (instructions are appended to the description).
+    embed_title = (request.form.get("embed_title") or f"CWL Roster Sign Up — {season_label}").strip()[:240]
+    embed_description = (request.form.get("embed_description") or "").strip()[:3000]
 
     # Insert panel first to get its ID for use in Discord custom_ids
     panel = CwlSignupPanel(
@@ -1073,8 +1234,8 @@ def coc_cwl_roster(guild_id):
     roster.sort(key=lambda x: (-(x["th"] or 0), -(x["rate_mo"] or -1)))
     db.close()
 
-    import json as _json
-    all_clans_json = _json.dumps({str(gc.id): (gc.clan_name or gc.clan_tag) for gc in all_clans})
+    # Rendered with |tojson in the template (escapes <, >, & inside the <script>).
+    all_clans_json = {str(gc.id): (gc.clan_name or gc.clan_tag) for gc in all_clans}
 
     return render_template("coc_cwl_roster.html", user=session["user"], guild=guild,
                            season=season, season_label=season_label,
@@ -1089,13 +1250,19 @@ def coc_cwl_roster_assign(guild_id):
     guild, err = require_guild(guild_id)
     if err:
         return err
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     player_tag = data.get("player_tag")
-    gc_id = data.get("gc_id")
+    try:
+        gc_id = int(data["gc_id"]) if data.get("gc_id") else None
+    except (TypeError, ValueError):
+        return jsonify(ok=False), 400
     now = datetime.now(UTC)
     season = f"{now.year}-{now.month:02d}"
 
     db = DBSession()
+    if gc_id and not db.query(GuildClan).filter_by(id=gc_id, guild_id=guild_id).first():
+        db.close()
+        return jsonify(ok=False), 404
     existing = db.query(CwlRosterSlot).filter_by(guild_id=guild_id, season=season, player_tag=player_tag).first()
     if gc_id:
         if existing:
@@ -1189,7 +1356,7 @@ def coc_clan_search(guild_id):
     if err:
         return {"results": []}
     q = request.args.get("q", "").strip()
-    if len(q) < 2:
+    if len(q) < 2 or len(q) > 50 or rate_limited("coc_search", 30, 60):
         return {"results": []}
     data = coc_get(f"/clans?name={requests.utils.quote(q)}&limit=8")
     if not data:
@@ -1200,6 +1367,12 @@ def coc_clan_search(guild_id):
     ]}
 
 
+MAX_CLANS_PER_GUILD = 50
+_backfill_slots = threading.BoundedSemaphore(2)
+_backfill_lock = threading.Lock()
+_backfill_running: set[str] = set()
+
+
 @app.route("/dashboard/<guild_id>/coc/add", methods=["POST"])
 def coc_clan_add(guild_id):
     guild, err = require_guild(guild_id)
@@ -1208,6 +1381,9 @@ def coc_clan_add(guild_id):
     tag = request.form.get("clan_tag", "").strip().upper().replace("O", "0")
     if not tag.startswith("#"):
         tag = "#" + tag
+    if not PLAYER_TAG_RE.match(tag):   # clan tags use the same alphabet
+        flash("Invalid clan tag.", "danger")
+        return redirect(url_for("coc_clans", guild_id=guild_id))
 
     data = coc_get(f"/clans/{tag.replace('#', '%23')}")
     if not data or "tag" not in data:
@@ -1220,6 +1396,10 @@ def coc_clan_add(guild_id):
         flash("This clan is already added.", "danger")
         db.close()
         return redirect(url_for("coc_clans", guild_id=guild_id))
+    if db.query(GuildClan).filter_by(guild_id=guild_id).count() >= MAX_CLANS_PER_GUILD:
+        flash(f"A server can track at most {MAX_CLANS_PER_GUILD} clans.", "danger")
+        db.close()
+        return redirect(url_for("coc_clans", guild_id=guild_id))
 
     db.add(GuildClan(guild_id=guild_id, clan_tag=tag, clan_name=clan_name))
     if not db.query(Clan).filter_by(tag=tag).first():
@@ -1228,9 +1408,26 @@ def coc_clan_add(guild_id):
     db.close()
 
     def _backfill():
-        asyncio.run(backfill_clan(tag, past_seasons(3)))
+        # At most BACKFILL_CONCURRENCY backfills at once per web worker; the rest wait their turn.
+        with _backfill_slots:
+            asyncio.run(backfill_clan(tag, past_seasons(3)))
 
-    threading.Thread(target=_backfill, daemon=True).start()
+    with _backfill_lock:
+        if tag in _backfill_running:
+            start = False
+        else:
+            _backfill_running.add(tag)
+            start = True
+    if start:
+        def _run():
+            try:
+                _backfill()
+            except Exception as e:
+                print(f"[web] backfill {tag} failed: {e}")
+            finally:
+                with _backfill_lock:
+                    _backfill_running.discard(tag)
+        threading.Thread(target=_run, daemon=True).start()
 
     flash(f"Clan {clan_name} added! Fetching last 3 months of CWL data in background.", "success")
     return redirect(url_for("coc_clans", guild_id=guild_id))
@@ -1519,13 +1716,80 @@ def coc_clan_manage(guild_id, gc_id):
                            all_guild_members=all_guild_members, clan_data=clan_data)
 
 
+class DiscordUnavailable(Exception):
+    """Discord didn't answer a check we can't safely skip (rate limit / outage)."""
+
+
+_member_cache: dict[tuple, tuple[float, bool]] = {}
+
+
+def is_guild_member(guild_id: str, user_id: str) -> bool:
+    """Exact membership check (works past the 1000-member page of guild_members())."""
+    key = (guild_id, user_id)
+    hit = _member_cache.get(key)
+    if hit and time.time() - hit[0] < _GUILD_CACHE_TTL:
+        return hit[1]
+    try:
+        r = requests.get(f"{DISCORD_API}/guilds/{guild_id}/members/{user_id}",
+                         headers={"Authorization": f"Bot {BOT_TOKEN}"})
+    except _requests.RequestException as e:
+        raise DiscordUnavailable() from e
+    if r.status_code == 404:
+        result = False
+    elif r.ok:
+        result = True
+    else:
+        raise DiscordUnavailable()
+    if len(_member_cache) > 10000:
+        _member_cache.clear()
+    _member_cache[key] = (time.time(), result)
+    return result
+
+
+@app.errorhandler(DiscordUnavailable)
+def _discord_unavailable(_e):
+    flash("Discord did not answer (rate limit?). Nothing was changed - try again in a moment.", "danger")
+    back = request.referrer or ""
+    return redirect(back if urlparse(back).netloc == request.host else url_for("guilds"))
+
+
+def _live_clan_tags(clan_tag: str) -> set:
+    data = coc_get(f"/clans/{clan_tag.replace('#', '%23')}")
+    return {m.get("tag") for m in (data or {}).get("memberList", [])}
+
+
+def _linked_to_guild_member(db, guild_id: str, player_tag: str) -> bool:
+    player = db.query(Player).filter_by(tag=player_tag).first()
+    if not player or not player.discord_user:
+        return False
+    return is_guild_member(guild_id, player.discord_user.discord_id)
+
+
+def _link_change_problem(db, guild_id: str, gc, player) -> str | None:
+    """Why this server's admin may NOT change `player`'s Discord link (None = allowed).
+
+    Links are global (one row per player, used by every server and by /legend_day, /follow...),
+    so a server may only touch players of its own clan, and never take a link away from
+    someone outside the server or from an account its owner verified with the API token.
+    """
+    in_roster = db.query(ClanMember).filter_by(guild_clan_id=gc.id, player_tag=player.tag).first()
+    if not in_roster and player.tag not in _live_clan_tags(gc.clan_tag):
+        return "That player is not in this clan."
+    if player.discord_user:
+        if player.is_verified:
+            return "This account was verified by its owner with /verify; only they can change the link."
+        if not is_guild_member(guild_id, player.discord_user.discord_id):
+            return "This account is linked to someone who is not in this server."
+    return None
+
+
 @app.route("/dashboard/<guild_id>/coc/<int:gc_id>/manage/add", methods=["POST"])
 def coc_clan_manage_add(guild_id, gc_id):
     guild, err = require_guild(guild_id)
     if err:
         return err
     player_tag = request.form.get("player_tag", "").strip()
-    if not player_tag:
+    if not PLAYER_TAG_RE.match(player_tag):
         flash("No player selected.", "danger")
         return redirect(url_for("coc_clan_manage", guild_id=guild_id, gc_id=gc_id))
     db = DBSession()
@@ -1533,6 +1797,12 @@ def coc_clan_manage_add(guild_id, gc_id):
     if not gc:
         db.close()
         abort(404)
+    # Same choices the page offers: accounts linked to a member of this server, or players
+    # currently in the clan. Anything else would let one server claim other people's accounts.
+    if not (_linked_to_guild_member(db, guild_id, player_tag) or player_tag in _live_clan_tags(gc.clan_tag)):
+        db.close()
+        flash("That player is not in this clan or linked to a member of this server.", "danger")
+        return redirect(url_for("coc_clan_manage", guild_id=guild_id, gc_id=gc_id))
     if not db.query(ClanMember).filter_by(guild_clan_id=gc_id, player_tag=player_tag).first():
         # Ensure player exists
         if not db.query(Player).filter_by(tag=player_tag).first():
@@ -1553,6 +1823,9 @@ def coc_clan_manage_remove(guild_id, gc_id):
         return err
     player_tag = request.form.get("player_tag", "").strip()
     db = DBSession()
+    if not db.query(GuildClan).filter_by(id=gc_id, guild_id=guild_id).first():
+        db.close()
+        abort(404)
     cm = db.query(ClanMember).filter_by(guild_clan_id=gc_id, player_tag=player_tag).first()
     if cm:
         db.delete(cm)
@@ -1573,10 +1846,21 @@ def coc_link_player(guild_id, gc_id):
         flash("Select a Discord user.", "danger")
         return redirect(url_for("coc_clan_manage", guild_id=guild_id, gc_id=gc_id))
     db = DBSession()
+    gc = db.query(GuildClan).filter_by(id=gc_id, guild_id=guild_id).first()
+    if not gc:
+        db.close()
+        abort(404)
     player = db.query(Player).filter_by(tag=player_tag).first()
     if not player:
         flash("Player not found.", "danger")
         db.close()
+        return redirect(url_for("coc_clan_manage", guild_id=guild_id, gc_id=gc_id))
+    problem = _link_change_problem(db, guild_id, gc, player)
+    if not problem and not (SNOWFLAKE_RE.match(discord_id) and is_guild_member(guild_id, discord_id)):
+        problem = "That Discord user is not a member of this server."
+    if problem:
+        db.close()
+        flash(problem, "danger")
         return redirect(url_for("coc_clan_manage", guild_id=guild_id, gc_id=gc_id))
     discord_user = db.query(DiscordUser).filter_by(discord_id=discord_id).first()
     if not discord_user:
@@ -1597,7 +1881,16 @@ def coc_unlink_player(guild_id, gc_id):
         return err
     player_tag = request.form.get("player_tag", "").strip()
     db = DBSession()
+    gc = db.query(GuildClan).filter_by(id=gc_id, guild_id=guild_id).first()
+    if not gc:
+        db.close()
+        abort(404)
     player = db.query(Player).filter_by(tag=player_tag).first()
+    problem = _link_change_problem(db, guild_id, gc, player) if player else None
+    if problem:
+        db.close()
+        flash(problem, "danger")
+        return redirect(url_for("coc_clan_manage", guild_id=guild_id, gc_id=gc_id))
     if player:
         player.discord_user_id = None
         db.commit()
@@ -1690,4 +1983,4 @@ def logout():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
+    app.run(host="127.0.0.1", port=5000)

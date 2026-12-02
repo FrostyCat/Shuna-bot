@@ -1,0 +1,254 @@
+{% extends "base.html" %}
+{% block title %}Panel właściciela — Shuna{% endblock %}
+
+{% block head %}
+<style>
+  .container { max-width: 1180px; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); margin-bottom: 28px; }
+  .grid-2 { display: grid; gap: 16px; grid-template-columns: 1fr 1fr; margin-bottom: 28px; }
+  @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
+  .svc { display: flex; flex-direction: column; gap: 6px; }
+  .svc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .svc-name { font-weight: 700; font-size: 16px; color: #fff; }
+  .pill { font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px; }
+  .pill.ok   { background: rgba(59,165,92,0.15); color: #4ade80; border: 1px solid rgba(59,165,92,0.35); }
+  .pill.bad  { background: rgba(225,29,72,0.15); color: #f87171; border: 1px solid rgba(225,29,72,0.35); }
+  .pill.warn { background: rgba(234,179,8,0.12); color: #facc15; border: 1px solid rgba(234,179,8,0.35); }
+  .pill.off  { background: var(--bg3); color: var(--muted2); border: 1px solid var(--border); }
+  .meta { font-size: 13px; color: var(--muted); }
+  .meta b { color: var(--text); font-weight: 600; }
+  .stat { font-size: 26px; font-weight: 800; color: #fff; }
+  .stat-label { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted2); }
+  .section-title { display: flex; align-items: baseline; justify-content: space-between; margin: 8px 0 12px; }
+  .section-title h2 { margin: 0; }
+  pre.log { background: #0a070c; border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+            font: 12px/1.5 Consolas, "Cascadia Mono", monospace; color: #e7dbe7; white-space: pre-wrap;
+            word-break: break-word; max-height: 560px; overflow: auto; }
+  pre.log .err { color: #f87171; } pre.log .warn { color: #facc15; } pre.log .done { color: #4ade80; }
+  .log-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .log-controls input[type=text] { width: 220px; }
+  .banner { padding: 12px 16px; border-radius: 10px; margin-bottom: 20px; font-size: 14px;
+            background: rgba(234,179,8,0.10); border: 1px solid rgba(234,179,8,0.35); color: #facc15; }
+  .muted-small { font-size: 12px; color: var(--muted2); }
+  .stats-table td.num, .stats-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .bar { height: 6px; border-radius: 3px; background: var(--bg3); overflow: hidden; margin-top: 4px; }
+  .bar > span { display: block; height: 100%; background: linear-gradient(90deg, var(--pink-dark), var(--pink)); }
+  form.inline { display: inline; margin: 0; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container">
+  <div class="section-title">
+    <h1>Panel właściciela</h1>
+    <span class="muted-small">Stan na {{ now }} UTC · następny priority pass: {{ next_priority }}</span>
+  </div>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="alert alert-{{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  {% if busy %}
+  <div class="banner">⚠️ Teraz trwa okno workera: <b>{{ busy }}</b>. Restart workera w tym czasie przerwie tę pracę.</div>
+  {% endif %}
+
+  {% for e in widget_errors %}
+    <div class="alert alert-danger">Nie udało się wczytać: {{ e }}</div>
+  {% endfor %}
+
+  <!-- Services -->
+  <h2>Usługi</h2>
+  <div class="grid">
+    {% for s in services %}
+    <div class="card svc">
+      <div class="svc-head">
+        <span class="svc-name">{{ s.unit }}</span>
+        {% if not s.installed %}
+          <span class="pill off">brak</span>
+        {% elif s.active == "active" %}
+          <span class="pill ok">działa</span>
+        {% elif s.active in ("activating", "reloading", "deactivating") %}
+          <span class="pill warn">{{ s.active }}</span>
+        {% else %}
+          <span class="pill bad">{{ s.active }}{% if s.sub %} ({{ s.sub }}){% endif %}</span>
+        {% endif %}
+      </div>
+      {% if s.installed %}
+      <div class="meta">Uruchomiona: <b>{{ s.uptime or "—" }}</b></div>
+      <div class="meta">RAM: <b>{{ s.memory_mb if s.memory_mb is not none else "—" }} MB</b> · PID {{ s.pid or "—" }} · restarty: {{ s.restarts or 0 }}</div>
+      {% endif %}
+      {% if s.restartable and s.installed %}
+      <form method="post" action="/admin/restart" class="inline"
+            onsubmit="return confirmRestart('{{ s.unit }}');">
+        <input type="hidden" name="unit" value="{{ s.unit }}">
+        <button class="btn btn-secondary btn-sm" type="submit" style="margin-top:6px;">↻ Restart</button>
+      </form>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+
+  <!-- Overview numbers -->
+  <h2>Przegląd</h2>
+  <div class="grid">
+    <div class="card"><div class="stat-label">Serwery Discord</div><div class="stat">{{ guild_count if guild_count is not none else "—" }}</div></div>
+    {% if db %}
+    <div class="card"><div class="stat-label">Gracze w bazie</div><div class="stat">{{ "{:,}".format(db.players).replace(",", " ") }}</div>
+      <div class="meta">Legend I: <b>{{ "{:,}".format(db.legend1 or 0).replace(",", " ") }}</b> · usunięte konta: {{ "{:,}".format(db.dead or 0).replace(",", " ") }}</div></div>
+    <div class="card"><div class="stat-label">Bitwy legend (24 h)</div><div class="stat">{{ "{:,}".format(db.battles_24h).replace(",", " ") }}</div></div>
+    <div class="card"><div class="stat-label">/follow</div><div class="stat">{{ db.follows }}</div>
+      <div class="meta"><b>{{ db.followers }}</b> użytkowników śledzi <b>{{ db.followed }}</b> graczy</div></div>
+    <div class="card"><div class="stat-label">Baza danych</div><div class="stat">{{ db.size }}</div>
+      <div class="meta">połączenia: <b>{{ db.connections }}</b></div></div>
+    {% endif %}
+    <div class="card">
+      <div class="stat-label">Serwer</div>
+      <div class="meta">Load: <b>{{ host.load }}</b> · uptime {{ host.uptime }}</div>
+      <div class="meta">RAM: <b>{{ host.mem }}</b></div>
+      {% if host.mem_pct is not none %}<div class="bar"><span style="width: {{ host.mem_pct }}%"></span></div>{% endif %}
+      <div class="meta" style="margin-top:6px;">Dysk: <b>{{ host.disk }}</b></div>
+      {% if host.disk_pct is not none %}<div class="bar"><span style="width: {{ host.disk_pct }}%"></span></div>{% endif %}
+    </div>
+  </div>
+
+  <!-- Worker passes -->
+  <h2>Przebiegi workera (ostatnie 50 h)</h2>
+  <table class="stats-table" style="margin-bottom:28px;">
+    <thead><tr><th>Zadanie</th><th>Status</th><th>Ostatnio zakończone</th><th class="num">Czas</th><th class="num">Średnio</th><th class="num">Ile razy</th><th>Szczegóły</th></tr></thead>
+    <tbody>
+    {% for p in passes %}
+      <tr>
+        <td><b>{{ p.label }}</b></td>
+        <td>{% if p.running_since %}<span class="pill warn">trwa od {{ p.running_since }}</span>{% else %}<span class="pill ok">ok</span>{% endif %}</td>
+        <td>{{ p.last_finished }}</td>
+        <td class="num">{{ p.last_duration }}</td>
+        <td class="num">{{ p.avg_duration }}</td>
+        <td class="num">{{ p.count }}</td>
+        <td class="muted-small">{{ p.running_info if p.running_since else (p.last_info ~ (" · " ~ p.last_extra if p.last_extra else "")) }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="7" class="meta">Brak danych z dziennika workera.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="grid-2">
+    <!-- API errors -->
+    <div>
+      <h2>CoC API (24 h)</h2>
+      {% if api %}
+      <div class="card">
+        <div class="meta">Błędy łącznie: <b>{{ api.total }}</b> · pauzy 429: <b>{{ api.pauses_429 }}</b> · błędy sieci: <b>{{ api.network }}</b></div>
+        <div class="meta" style="margin:8px 0;">
+          {% for status, n in api.by_status %}<span class="pill {{ 'off' if status in ('404','403') else 'bad' }}" style="margin-right:6px;">{{ status }}: {{ n }}</span>{% endfor %}
+        </div>
+        <table class="stats-table">
+          <thead><tr><th>Najczęstsze</th><th class="num">Ile</th></tr></thead>
+          <tbody>
+          {% for kind, n in api.top_kinds %}<tr><td class="muted-small">{{ kind }}</td><td class="num">{{ n }}</td></tr>{% endfor %}
+          </tbody>
+        </table>
+        <p class="muted-small" style="margin-top:8px;">404 = usunięte/zbanowane konta, 403 = prywatny war log — to normalne.</p>
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- DB tables -->
+    <div>
+      <h2>Największe tabele</h2>
+      {% if db %}
+      <table class="stats-table">
+        <thead><tr><th>Tabela</th><th class="num">Wiersze</th><th class="num">Rozmiar</th></tr></thead>
+        <tbody>
+        {% for name, rows, size in db.tables %}
+          <tr><td>{{ name }}</td><td class="num">{{ "{:,}".format(rows).replace(",", " ") }}</td><td class="num">{{ size }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% if db.top_followed %}
+      <h2 style="margin-top:20px;">Najczęściej śledzeni</h2>
+      <table class="stats-table">
+        <tbody>
+        {% for tag, n, name in db.top_followed %}<tr><td>{{ name or tag }} <span class="muted-small">{{ tag }}</span></td><td class="num">{{ n }}</td></tr>{% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- Recent errors -->
+  <h2>Ostatnie błędy (24 h)</h2>
+  <pre class="log" style="max-height:300px; margin-bottom:28px;">{% for l in recent_errors %}{{ l }}
+{% else %}Brak błędów 🎉{% endfor %}</pre>
+
+  <!-- Logs -->
+  <h2>Logi</h2>
+  <div class="log-controls">
+    <select id="logUnit">{% for u in log_units %}<option value="{{ u }}">{{ u }}</option>{% endfor %}</select>
+    <select id="logN"><option value="200">200 linii</option><option value="500" selected>500 linii</option><option value="1500">1500 linii</option></select>
+    <input type="text" id="logQ" placeholder="Filtr (np. error, done in, #TAG)">
+    <label class="meta"><input type="checkbox" id="logWatchdog"> watchdog</label>
+    <label class="meta"><input type="checkbox" id="logAuto"> auto-odświeżanie</label>
+    <button class="btn btn-primary btn-sm" id="logLoad" type="button">Pokaż</button>
+  </div>
+  <pre class="log" id="logBox">Wybierz usługę i kliknij „Pokaż”.</pre>
+</div>
+
+<script>
+  function confirmRestart(unit) {
+    const busy = {{ (busy or "") | tojson }};
+    let msg = `Zrestartować ${unit}?`;
+    if (unit === "web") msg += "\n\nTa strona będzie niedostępna przez kilka sekund.";
+    if (unit === "worker" && busy) msg += `\n\nUWAGA: trwa ${busy} — restart ją przerwie!`;
+    if (unit === "bot") msg += "\n\nBot rozłączy się z Discordem na ~10-20 s.";
+    return confirm(msg);
+  }
+
+  const box = document.getElementById("logBox");
+  let timer = null;
+
+  function classify(line) {
+    if (/traceback|exception|error|API (429|5\d\d)/i.test(line)) return "err";
+    if (/warning|API 403|pausing/i.test(line)) return "warn";
+    if (/done in|Logged in|done$/.test(line)) return "done";
+    return "";
+  }
+
+  async function loadLogs() {
+    const p = new URLSearchParams({
+      unit: document.getElementById("logUnit").value,
+      n: document.getElementById("logN").value,
+      q: document.getElementById("logQ").value,
+      watchdog: document.getElementById("logWatchdog").checked ? "1" : "0",
+    });
+    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+    try {
+      const res = await fetch(`/admin/logs?${p}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      box.replaceChildren();
+      if (!data.lines.length) { box.textContent = "(brak linii)"; return; }
+      for (const line of data.lines) {
+        const span = document.createElement("span");
+        const c = classify(line);
+        if (c) span.className = c;
+        span.textContent = line + "\n";
+        box.appendChild(span);
+      }
+      if (atBottom || !timer) box.scrollTop = box.scrollHeight;
+    } catch (e) {
+      box.textContent = "Błąd wczytywania logów: " + e.message;
+    }
+  }
+
+  document.getElementById("logLoad").addEventListener("click", loadLogs);
+  document.getElementById("logQ").addEventListener("keydown", e => { if (e.key === "Enter") loadLogs(); });
+  document.getElementById("logAuto").addEventListener("change", e => {
+    clearInterval(timer); timer = null;
+    if (e.target.checked) { loadLogs(); timer = setInterval(loadLogs, 5000); }
+  });
+</script>
+{% endblock %}

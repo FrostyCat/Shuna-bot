@@ -267,7 +267,7 @@
   const GUILD_ID    = "{{ guild.id }}";
   const ASSIGN_URL  = `/dashboard/${GUILD_ID}/coc/family/roster/assign`;
   const TOGGLE_URL  = `/dashboard/${GUILD_ID}/coc/family/roster/clan/toggle`;
-  const ALL_CLANS   = {{ all_clans_json | safe }};
+  const ALL_CLANS   = {{ all_clans_json | tojson }};
 
   // Track current assigned values for counter updates
   document.querySelectorAll(".clan-select").forEach(sel => {
