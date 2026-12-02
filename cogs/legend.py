@@ -76,8 +76,7 @@ async def render_legend_day_for_tag(
         player_data = await get_player(player.tag)
         if player_data and is_legend(player_data[5]) and not is_legend_i(player_data[5]):
             from cogs.ranked import build_ranked_message
-            embed, view = await build_ranked_message(session, player, 0, player_data)
-            return embed, None, view, None
+            return await build_ranked_message(session, player, 0, player_data) + (None,)
 
         if is_first_day(player):
             return build_first_day_embed(player), None, None, None

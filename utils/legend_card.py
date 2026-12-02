@@ -729,6 +729,202 @@ def render_legend_card(d: LegendCardData) -> io.BytesIO:
     return buf
 
 
+# --------------------------------------------------------------------------- ranked tournament card
+
+@dataclass
+class RankedCardRow:
+    stars: int
+    destruction: int
+    trophies: int
+
+
+@dataclass
+class RankedCardData:
+    name: str
+    tag: str
+    league: str | None                   # "Legend League II" (current week only)
+    week_label: str                      # "This tournament" / "Last tournament"
+    week_dates: str                      # "Mon 30.11 → Mon 07.12"
+    is_finished: bool
+    attacks: list[RankedCardRow] = field(default_factory=list)   # chronological
+    defenses: list[RankedCardRow] = field(default_factory=list)  # chronological
+    attack_slots: int | None = None      # attacks per tournament (L2 30, L3 24); None = unknown
+    start_trophies: int | None = None
+    end_trophies: int | None = None
+    tracked_since: str | None = None
+
+
+TILE_COLS = 5
+TILE_H = 60
+TILE_GAP = 8
+RANKED_TOP = (58, 36, 120)               # violet banner (legend day is burgundy)
+RANKED_BOTTOM = (31, 18, 70)
+RANKED_SUB = (40, 22, 80)
+
+
+def _banner(img: Image.Image, box, top, bottom, s: int):
+    x0, y0, x1, y1 = box
+    grad = _vgradient(((x1 - x0) * s, (y1 - y0) * s), top, bottom)
+    mask = Image.new("L", grad.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, grad.size[0] - 1, grad.size[1] - 1), radius=16 * s, fill=255)
+    img.paste(grad, (x0 * s, y0 * s), mask)
+    tex = Image.new("RGBA", grad.size, (0, 0, 0, 0))
+    td = ImageDraw.Draw(tex)
+    step = 46 * s
+    for k in range(-grad.size[1], grad.size[0], step):
+        td.line((k, 0, k + grad.size[1], grad.size[1]), fill=(255, 255, 255, 10), width=2 * s)
+        td.line((k + grad.size[1], 0, k, grad.size[1]), fill=(0, 0, 0, 18), width=2 * s)
+    tex_mask = Image.new("L", grad.size, 0)
+    tex_mask.paste(tex.getchannel("A"), (0, 0), mask)
+    img.paste(tex.convert("RGB"), (x0 * s, y0 * s), tex_mask)
+
+
+def render_ranked_card(d: RankedCardData) -> io.BytesIO:
+    """Weekly ranked tournament card: up to 30 attacks and 30+ defenses as compact tiles
+    (stars + trophies, no names), five per row, attacks left and defenses right."""
+    s = SS
+    attacks, defenses = list(d.attacks), list(d.defenses)
+    atk_total = sum(a.trophies for a in attacks)
+    def_total = sum(x.trophies for x in defenses)
+    net = atk_total + def_total
+    avg_stars = (sum(a.stars for a in attacks) / len(attacks)) if attacks else 0.0
+    no_battles = not attacks and not defenses
+
+    slots = max(d.attack_slots or 0, len(attacks), len(defenses), TILE_COLS)
+    tile_rows = math.ceil(slots / TILE_COLS)
+
+    header_h = 112
+    banner_h = 182
+    rows_h = EMPTY_PANEL_H if no_battles else tile_rows * TILE_H + (tile_rows - 1) * TILE_GAP
+    footer_h = 46
+    H = PAD + header_h + GAP + banner_h + GAP + rows_h + 12 + footer_h
+
+    img = Image.new("RGB", (W * s, H * s), BG)
+    draw = ImageDraw.Draw(img)
+    tr = TextRenderer(img, s)
+    inner_l, inner_r = PAD, W - PAD
+
+    # ---------------- header
+    y0 = PAD
+    _rr(draw, (inner_l, y0, inner_r, y0 + header_h), 16, PANEL, s)
+    x = inner_l + 24
+    line1 = y0 + 42
+    cx = x
+    if d.league:
+        lw = tr.measure(d.league, 22, "bold")
+        _rr(draw, (x, y0 + 15, x + lw + 24, y0 + 51), 9, (30, 31, 34), s)
+        tr.text(x + 12, line1, d.league, 22, (196, 181, 253), "bold")
+        cx = x + lw + 36
+    tr.text(cx, line1, d.tag, 24, MUTED, "regular")
+
+    stats = []
+    if d.start_trophies is not None:
+        stats.append(("START", d.start_trophies))
+    if d.end_trophies is not None:
+        stats.append(("END" if d.is_finished else "NOW", d.end_trophies))
+    box_w = 170
+    bx = inner_r - 16 - box_w * len(stats) - 10 * max(0, len(stats) - 1)
+    name_max = (bx - 20 if stats else inner_r - 24) - x
+    tr.text(x, y0 + 94, d.name, 38, TEXT, "black", max_w=name_max, fallback=d.tag)
+    for label, val in stats:
+        _rr(draw, (bx, y0 + 14, bx + box_w, y0 + header_h - 14), 12, (30, 31, 34), s)
+        tr.text(bx + box_w / 2, y0 + 42, label, 16, MUTED, "bold", align="center")
+        vw = tr.measure(str(val), 32, "black")
+        tot = vw + 8 + 26
+        vx = bx + (box_w - tot) / 2
+        tr.text(vx, y0 + 82, str(val), 32, TEXT, "black")
+        _trophy(draw, vx + vw + 8, y0 + 56, 27, s)
+        bx += box_w + 10
+
+    # ---------------- banner
+    y1 = y0 + header_h + GAP
+    _banner(img, (inner_l, y1, inner_r, y1 + banner_h), RANKED_TOP, RANKED_BOTTOM, s)
+    bl = inner_l + 26
+    tr.text(bl, y1 + 48, d.week_label.upper(), 30, TEXT, "black")
+    tr.text(bl, y1 + 80, d.week_dates, 22, BANNER_SUB, "regular")
+    net_txt = _signed(net)
+    nw = tr.measure(net_txt, 58, "black")
+    right = inner_r - 30
+    _trophy(draw, right - 46, y1 + 22, 50, s)
+    net_col = NET_POS if net > 0 else (NET_NEG if net < 0 else TEXT)
+    tr.text(right - 46 - 12, y1 + 72, net_txt, 58, net_col, "black", align="right")
+    tr.text(right - 46 - 12 - nw - 16, y1 + 68, "NET", 20, BANNER_SUB, "bold", align="right")
+
+    col_w = (inner_r - inner_l - GAP) / 2
+    sub_y0, sub_y1 = y1 + 100, y1 + banner_h - 14
+    sub_base = sub_y0 + 44
+    for ci in range(2):
+        cx0 = inner_l + 14 + ci * (col_w + GAP)
+        cx1 = (inner_l + col_w - 6) if ci == 0 else (inner_r - 14)
+        _rr(draw, (cx0, sub_y0, cx1, sub_y1), 12, RANKED_SUB, s)
+        lx = cx0 + 18
+        if ci == 0:
+            lx += tr.text(lx, sub_base, "Attacks", 24, TEXT, "bold") + 12
+            cnt = f"{len(attacks)}/{d.attack_slots}" if d.attack_slots else str(len(attacks))
+            lx += tr.text(lx, sub_base, cnt, 22, BANNER_SUB, "bold") + 14
+            if attacks:
+                _star(draw, lx + 10, sub_base - 8, 10, True, s)
+                tr.text(lx + 24, sub_base, f"{avg_stars:.2f} avg", 22, BANNER_SUB, "bold")
+            val = atk_total
+        else:
+            lx += tr.text(lx, sub_base, "Defenses", 24, TEXT, "bold") + 12
+            tr.text(lx, sub_base, str(len(defenses)), 22, BANNER_SUB, "bold")
+            val = def_total
+        _trophy(draw, cx1 - 18 - 26, sub_base - 25, 28, s)
+        tr.text(cx1 - 18 - 26 - 8, sub_base + 1, _signed(val), 30, _trophy_color(val) if val else TEXT, "black",
+                align="right")
+
+    # ---------------- tiles
+    y2 = y1 + banner_h + GAP
+    if no_battles:
+        _rr(draw, (inner_l, y2, inner_r, y2 + EMPTY_PANEL_H), 14, ROW_EMPTY, s)
+        msg = "No ranked battles in this tournament" if d.is_finished else "No ranked battles yet this tournament"
+        tr.text(W / 2, y2 + EMPTY_PANEL_H / 2 + 9, msg, 24, MUTED, "bold", align="center")
+    else:
+        tile_w = (col_w - (TILE_COLS - 1) * TILE_GAP) / TILE_COLS
+        for ci, (items, is_attack) in enumerate(((attacks, True), (defenses, False))):
+            col_x = inner_l + ci * (col_w + GAP)
+            # Defenses have no fixed limit: the stored ones, then empty tiles to even out the grid.
+            for slot in range(slots):
+                r_i, c_i = divmod(slot, TILE_COLS)
+                tx0 = col_x + c_i * (tile_w + TILE_GAP)
+                ty0 = y2 + r_i * (TILE_H + TILE_GAP)
+                tx1, ty1 = tx0 + tile_w, ty0 + TILE_H
+                mid = (tx0 + tx1) / 2
+                if slot < len(items):
+                    r = items[slot]
+                    three = r.stars >= 3
+                    color = ROW
+                    if three:
+                        color = _blend(ROW, GOLD, 0.22) if is_attack else _blend(ROW, RED, 0.16)
+                    _rr(draw, (tx0, ty0, tx1, ty1), 10, color, s)
+                    if three:
+                        accent = GOLD if is_attack else RED
+                        draw.rounded_rectangle((tx0 * s, (ty1 - 5) * s, tx1 * s, ty1 * s), radius=3 * s, fill=accent)
+                    tr.text(mid, ty0 + 30, _signed(r.trophies), 26, _trophy_color(r.trophies), "black", align="center")
+                    star_r = 7.5
+                    for k in range(3):
+                        _star(draw, mid + (k - 1) * 19, ty0 + 44, star_r, k < r.stars, s)
+                else:
+                    _rr(draw, (tx0, ty0, tx1, ty1), 10, ROW_EMPTY, s)
+                    if is_attack and (d.attack_slots is None or slot < d.attack_slots):
+                        tr.text(mid, ty0 + TILE_H / 2 + 7, f"#{slot + 1}", 18, DIM, "bold", align="center")
+
+    # ---------------- footer
+    fy = y2 + rows_h + 12 + 30
+    left_txt = "Tournament: Monday 05:00 → Monday 05:00 UTC"
+    if d.tracked_since:
+        left_txt = f"Tracked since {d.tracked_since}  ·  {left_txt}"
+    tr.text(inner_l + 4, fy, left_txt, 20, DIM, "regular")
+    tr.text(inner_r - 4, fy, "Shuna", 21, MUTED, "bold", align="right")
+
+    out = img.resize((W, H), Image.LANCZOS)
+    buf = io.BytesIO()
+    out.save(buf, format="PNG", optimize=True)
+    buf.seek(0)
+    return buf
+
+
 if __name__ == "__main__":  # quick manual preview: python -m utils.legend_card out.png
     demo = LegendCardData(
         name="Noobsty", tag="#9JVUQCG9", day_label="Today", day_date="Tue, Dec 1, 2026", is_finished=False,

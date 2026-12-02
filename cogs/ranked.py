@@ -7,6 +7,7 @@ Battles come from the battlelog with battleType "ranked" (attacks.battle_type = 
 the worker stores them for players linked to Discord or in a clan added on a server, and
 this command pulls the battlelog itself for anyone else.
 """
+import asyncio
 import math
 import traceback
 from datetime import UTC, datetime, timedelta
@@ -19,8 +20,10 @@ from helpers import WARSAW, is_legend, is_legend_i, legend_day_start
 from models import Attack, Player
 from cogs.legend import (
     LD_PREFIX, _fetch_opponent_names, _format_opponent_line, _report_view_error,
-    player_profile_url, refresh_battles, resolve_player, tag_autocomplete,
+    _edit_file_kwargs, _send_file_kwargs, player_profile_url, refresh_battles, resolve_player,
+    tag_autocomplete,
 )
+from utils.legend_card import RankedCardData, RankedCardRow, render_ranked_card
 
 # A Monday 05:00 UTC tournament start (currentLeagueSeasonId 1796014800).
 TOURNAMENT_EPOCH = datetime(2026, 11, 30, 5, 0, tzinfo=UTC)
@@ -28,6 +31,13 @@ TOURNAMENT_LENGTH = timedelta(days=7)
 MAX_WEEKS_BACK = 8
 RK_PREFIX = "rk"
 COLOR = 0x6D28D9
+RANKED_CARD_FILENAME = "ranked.png"
+# Attacks per tournament (observed: Legend League II players reach 30, III players 24).
+ATTACK_LIMITS = {"Legend League II": 30, "Legend II": 30, "Legend League III": 24, "Legend III": 24}
+
+
+def attack_limit(tier: str | None) -> int | None:
+    return ATTACK_LIMITS.get(tier or "")
 
 
 def tournament_window(week_offset: int = 0, now: datetime | None = None) -> tuple[datetime, datetime]:
@@ -75,7 +85,8 @@ def _field_blocks(lines: list[str], max_fields: int = 2, limit: int = 1024) -> t
 
 
 async def build_ranked_embed(session, player, week_offset: int, player_data=None):
-    """(embed, opponents) for one tournament week of a player.
+    """(embed, card_file, opponents) for one tournament week of a player; card_file is None
+    when the image could not be rendered (the embed then lists the battles as text).
     player_data: get_player() tuple for the live trophies/league (current week only)."""
     start, end = tournament_window(week_offset)
     rows = _ranked_rows(session, player, start, end)
@@ -134,6 +145,34 @@ async def build_ranked_embed(session, player, week_offset: int, player_data=None
         embed.add_field(name="📆 Days", value="```\n" + "\n".join(table) + "\n```", inline=False)
 
         names = await _fetch_opponent_names(session, rows)
+
+    # ---- image card (all battles as tiles); text lists only if rendering fails
+    show_live = week_offset == 0 and now_trophies is not None and is_legend(tier) and not is_legend_i(tier)
+    card_file = None
+    try:
+        card = RankedCardData(
+            name=player.name or player.tag,
+            tag=player.tag,
+            league=tier if week_offset == 0 else None,
+            week_label=_week_label(week_offset),
+            week_dates=f"{_fmt_day(start)} → {_fmt_day(end)}",
+            is_finished=week_offset < 0,
+            attacks=[RankedCardRow(a.stars, a.destruction, a.trophies) for a in attacks],
+            defenses=[RankedCardRow(d.stars, d.destruction, d.trophies) for d in defenses],
+            attack_slots=attack_limit(tier) if week_offset == 0 else None,
+            start_trophies=now_trophies - net if show_live and tracked_whole_week else None,
+            end_trophies=now_trophies if show_live else None,
+            tracked_since=(tracked.astimezone(WARSAW).strftime("%Y-%m-%d")
+                           if tracked and not tracked_whole_week and tracked < end else None),
+        )
+        buf = await asyncio.to_thread(render_ranked_card, card)
+        card_file = discord.File(buf, filename=RANKED_CARD_FILENAME)
+        embed.set_image(url=f"attachment://{RANKED_CARD_FILENAME}")
+    except Exception as e:
+        print(f"[ranked] card render failed for {player.tag}, falling back to text: {e!r}")
+        traceback.print_exc()
+
+    if card_file is None and rows:
         atk_lines = [_format_opponent_line(a.defender, names.get(a.defender), "⚔️", a.stars, a.destruction, a.trophies)
                      for a in reversed(attacks)]
         def_lines = [_format_opponent_line(d.defender, names.get(d.defender), "🛡️", d.stars, d.destruction, d.trophies)
@@ -145,7 +184,7 @@ async def build_ranked_embed(session, player, week_offset: int, player_data=None
             label = f"{title} (latest {shown} of {len(battle_lines)})" if shown < len(battle_lines) else title
             for i, block in enumerate(blocks):
                 embed.add_field(name=label if i == 0 else "​", value=block, inline=False)
-    else:
+    elif card_file is None:
         embed.add_field(name="No ranked battles", value="No ranked battles stored for this tournament.", inline=False)
 
     footer = "Tournament: Monday 05:00 UTC → Monday 05:00 UTC"
@@ -162,7 +201,7 @@ async def build_ranked_embed(session, player, week_offset: int, player_data=None
         icon = "⚔️" if r.is_attack else "🛡️"
         label = names.get(r.defender, r.defender)
         opponents.append((r.defender, label, f"{icon} {r.stars}⭐ {r.destruction}% {r.trophies:+} ({r.defender})"))
-    return embed, opponents
+    return embed, card_file, opponents
 
 
 def ranked_view(player_tag: str, week_offset: int = 0, opponents: list | None = None) -> discord.ui.View:
@@ -189,9 +228,9 @@ def ranked_view(player_tag: str, week_offset: int = 0, opponents: list | None = 
 
 
 async def build_ranked_message(session, player, week_offset: int, player_data=None):
-    """(embed, view) for a player's tournament week."""
-    embed, opponents = await build_ranked_embed(session, player, week_offset, player_data)
-    return embed, ranked_view(player.tag, week_offset, opponents)
+    """(embed, card_file, view) for a player's tournament week."""
+    embed, card_file, opponents = await build_ranked_embed(session, player, week_offset, player_data)
+    return embed, card_file, ranked_view(player.tag, week_offset, opponents)
 
 
 async def _rk_show_week(interaction: discord.Interaction, player_tag: str, week_offset: int, refresh: bool):
@@ -206,11 +245,11 @@ async def _rk_show_week(interaction: discord.Interaction, player_tag: str, week_
         if refresh:
             await refresh_battles(session, player)
         player_data = await get_player(player.tag) if week_offset == 0 else None
-        embed, view = await build_ranked_message(session, player, week_offset, player_data)
+        embed, card_file, view = await build_ranked_message(session, player, week_offset, player_data)
     finally:
         session.close()
-    # attachments=[] drops a legend day card image if this message used to show one
-    await interaction.edit_original_response(embed=embed, view=view, attachments=[])
+    # replaces the previous card image (or a legend day card) instead of stacking it
+    await interaction.edit_original_response(embed=embed, view=view, **_edit_file_kwargs(card_file))
 
 
 async def handle_ranked_component(interaction: discord.Interaction) -> bool:
@@ -231,21 +270,21 @@ async def handle_ranked_component(interaction: discord.Interaction) -> bool:
 
 
 async def render_ranked_for_tag(tag: str):
-    """(embed, view, error) for /ranked."""
+    """(embed, card_file, view, error) for /ranked."""
     session = Session()
     try:
         player, error = await resolve_player(session, tag)
         if error:
-            return None, None, error
+            return None, None, None, error
         player_data = await get_player(player.tag)
         tier = player_data[5] if player_data else None
         if is_legend_i(tier):
-            return None, None, (f"ℹ️ **{player.name}** is in {tier} — legend days, not ranked tournaments. "
+            return None, None, None, (f"ℹ️ **{player.name}** is in {tier} — legend days, not ranked tournaments. "
                                 f"Use `/legendday`.")
         if not is_legend(tier):
-            return None, None, f"❌ **{player.name}** is not in Legend League II or III (now: {tier or 'unknown'})."
-        embed, view = await build_ranked_message(session, player, 0, player_data)
-        return embed, view, None
+            return None, None, None, f"❌ **{player.name}** is not in Legend League II or III (now: {tier or 'unknown'})."
+        embed, card_file, view = await build_ranked_message(session, player, 0, player_data)
+        return embed, card_file, view, None
     finally:
         session.close()
 
@@ -277,11 +316,11 @@ class RankedCog(discord.Cog):
         tag: discord.Option(str, "Player tag, e.g. #ABC123", autocomplete=tag_autocomplete),
     ):
         await ctx.defer()
-        embed, view, error = await render_ranked_for_tag(tag)
+        embed, card_file, view, error = await render_ranked_for_tag(tag)
         if error:
             await ctx.followup.send(error)
             return
-        await ctx.followup.send(embed=embed, view=view)
+        await ctx.followup.send(embed=embed, view=view, **_send_file_kwargs(card_file))
 
 
 def setup(bot: discord.Bot):
