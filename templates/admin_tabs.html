@@ -1,0 +1,11 @@
+<style>
+  .admin-tabs { display: flex; gap: 6px; margin-bottom: 22px; border-bottom: 1px solid var(--border); }
+  .admin-tabs a { padding: 9px 16px; font-size: 14px; font-weight: 600; color: var(--muted);
+                  border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .admin-tabs a:hover { color: var(--text); }
+  .admin-tabs a.active { color: var(--pink); border-bottom-color: var(--pink); }
+</style>
+<nav class="admin-tabs">
+  <a href="/admin" class="{{ 'active' if request.path == '/admin' else '' }}">Status</a>
+  <a href="/admin/servers" class="{{ 'active' if request.path.startswith('/admin/servers') else '' }}">Serwery</a>
+</nav>

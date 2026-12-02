@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Serwery — Panel właściciela{% endblock %}
+
+{% block head %}
+<style>
+  .container { max-width: 1180px; }
+  .srv-icon { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; vertical-align: middle; }
+  .srv-ph { width: 36px; height: 36px; border-radius: 50%; background: var(--discord); color: #fff; font-weight: 700;
+            display: inline-flex; align-items: center; justify-content: center; font-size: 15px; }
+  .srv-name { font-weight: 600; color: #fff; }
+  .muted-small { font-size: 12px; color: var(--muted2); }
+  .pill { font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
+  .pill.ok   { background: rgba(59,165,92,0.15); color: #4ade80; border: 1px solid rgba(59,165,92,0.35); }
+  .pill.warn { background: rgba(234,179,8,0.12); color: #facc15; border: 1px solid rgba(234,179,8,0.35); }
+  .pill.off  { background: var(--bg3); color: var(--muted2); border: 1px solid var(--border); }
+  .stats-table td.num, .stats-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .stats-table tr.click { cursor: pointer; }
+  .filter { margin-bottom: 14px; width: 280px; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container">
+  {% include "admin_tabs.html" %}
+  <h1>Serwery bota</h1>
+  <p style="margin-bottom:18px;">{{ rows|length }} serwerów · łącznie ok. {{ "{:,}".format(total_members).replace(",", " ") }} członków</p>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}<div class="alert alert-{{ category }}">{{ message }}</div>{% endfor %}
+  {% endwith %}
+  {% for e in errors %}<div class="alert alert-danger">Discord: {{ e }}</div>{% endfor %}
+
+  <input type="text" class="filter" id="filter" placeholder="Szukaj serwera…">
+  <table class="stats-table" id="servers">
+    <thead><tr>
+      <th></th><th>Serwer</th><th class="num">Członkowie</th><th class="num">Online</th>
+      <th>Twój dostęp</th><th class="num">Klany</th><th class="num">Roster</th><th class="num">X feed</th><th>Konfiguracja</th>
+    </tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr class="click" data-name="{{ r.name|lower }}" onclick="location.href='/admin/servers/{{ r.id }}'">
+        <td style="width:48px;">{% if r.icon %}<img class="srv-icon" src="{{ r.icon }}" alt="">{% else %}<span class="srv-ph">{{ r.name[:1] }}</span>{% endif %}</td>
+        <td><a class="srv-name" href="/admin/servers/{{ r.id }}">{{ r.name }}</a><div class="muted-small">{{ r.id }}</div></td>
+        <td class="num">{{ "{:,}".format(r.members or 0).replace(",", " ") }}</td>
+        <td class="num">{{ "{:,}".format(r.online or 0).replace(",", " ") }}</td>
+        <td>
+          {% if r.access == "owner" %}<span class="pill ok">właściciel</span>
+          {% elif r.access == "admin" %}<span class="pill ok">admin</span>
+          {% elif r.access == "member" %}<span class="pill off">członek</span>
+          {% else %}<span class="pill off">brak</span>{% endif %}
+        </td>
+        <td class="num">{{ r.clans }}</td>
+        <td class="num">{{ r.roster }}</td>
+        <td class="num">{{ r.xsubs }}</td>
+        <td>{% if r.configured or r.clans %}<span class="pill ok">skonfigurowany</span>{% else %}<span class="pill warn">nieużywany?</span>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+<script>
+  document.getElementById("filter").addEventListener("input", e => {
+    const q = e.target.value.toLowerCase();
+    for (const tr of document.querySelectorAll("#servers tbody tr"))
+      tr.style.display = tr.dataset.name.includes(q) ? "" : "none";
+  });
+</script>
+{% endblock %}

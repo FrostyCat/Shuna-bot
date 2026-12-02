@@ -251,8 +251,16 @@ def require_guild(guild_id: str):
 
 
 from web_admin import admin_bp  # noqa: E402  (registered after `app` is configured)
+import web_admin_servers  # noqa: E402,F401  (adds the /admin/servers routes to admin_bp)
+
+def reset_bot_guild_cache():
+    global _bot_guild_cache
+    _bot_guild_cache = (set(), 0.0)
+
 
 app.config["BOT_GUILD_IDS"] = bot_guild_ids
+app.config["BOT_GUILD_IDS_RESET"] = reset_bot_guild_cache
+app.config["GUILD_MEMBERS"] = guild_members
 app.register_blueprint(admin_bp)
 
 

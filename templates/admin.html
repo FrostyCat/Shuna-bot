@@ -39,6 +39,7 @@
 
 {% block content %}
 <div class="container">
+  {% include "admin_tabs.html" %}
   <div class="section-title">
     <h1>Panel właściciela</h1>
     <span class="muted-small">Stan na {{ now }} UTC · następny priority pass: {{ next_priority }}</span>

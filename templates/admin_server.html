@@ -1,0 +1,169 @@
+{% extends "base.html" %}
+{% block title %}{{ g.name }} — Panel właściciela{% endblock %}
+
+{% block head %}
+<style>
+  .container { max-width: 1180px; }
+  .head { display: flex; align-items: center; gap: 16px; margin-bottom: 18px; }
+  .head img, .head .ph { width: 64px; height: 64px; border-radius: 50%; object-fit: cover; }
+  .head .ph { background: var(--discord); color: #fff; font-weight: 800; font-size: 26px;
+              display: inline-flex; align-items: center; justify-content: center; }
+  .head h1 { margin: 0; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); margin-bottom: 26px; }
+  .grid-2 { display: grid; gap: 16px; grid-template-columns: 1fr 1fr; margin-bottom: 26px; }
+  @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
+  .meta { font-size: 13px; color: var(--muted); line-height: 1.7; }
+  .meta b { color: var(--text); font-weight: 600; }
+  .stat { font-size: 24px; font-weight: 800; color: #fff; }
+  .stat-label { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted2); }
+  .pill { font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
+  .pill.ok   { background: rgba(59,165,92,0.15); color: #4ade80; border: 1px solid rgba(59,165,92,0.35); }
+  .pill.bad  { background: rgba(225,29,72,0.15); color: #f87171; border: 1px solid rgba(225,29,72,0.35); }
+  .pill.off  { background: var(--bg3); color: var(--muted2); border: 1px solid var(--border); }
+  .muted-small { font-size: 12px; color: var(--muted2); }
+  .stats-table td.num, .stats-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .cat { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; color: var(--muted2); margin: 12px 0 4px; }
+  .chan { font-size: 13px; display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px solid rgba(244,114,182,0.06); }
+  .chan .n { color: var(--text); }
+  .chan.hidden .n { color: var(--muted2); text-decoration: line-through; }
+  .post { border-left: 3px solid var(--pink); background: var(--bg3); padding: 8px 12px; border-radius: 6px; margin-bottom: 8px; font-size: 13px; }
+  .post .t { font-size: 11px; color: var(--muted2); margin-bottom: 4px; }
+  .post .et { font-weight: 700; color: #fff; }
+  .post .ed, .post .c { white-space: pre-wrap; word-break: break-word; color: var(--text); }
+  .danger-zone { border: 1px solid rgba(225,29,72,0.35); border-radius: 12px; padding: 18px; margin-top: 30px; }
+  .danger-zone h2 { color: #f87171; }
+  .back { font-size: 13px; color: var(--muted); display: inline-block; margin-bottom: 14px; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container">
+  {% include "admin_tabs.html" %}
+  <a class="back" href="/admin/servers">← wszystkie serwery</a>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}<div class="alert alert-{{ category }}">{{ message }}</div>{% endfor %}
+  {% endwith %}
+
+  <div class="head">
+    {% if g.icon %}<img src="{{ g.icon }}" alt="">{% else %}<span class="ph">{{ g.name[:1] }}</span>{% endif %}
+    <div>
+      <h1>{{ g.name }}</h1>
+      <div class="muted-small">{{ g.id }} · utworzony {{ g.created }} · bot od {{ g.joined }} UTC</div>
+    </div>
+    {% if g.access in ("owner", "admin") %}
+      <a class="btn btn-secondary btn-sm" style="margin-left:auto;" href="/dashboard/{{ g.id }}">Otwórz dashboard serwera →</a>
+    {% endif %}
+  </div>
+
+  {% for w in warnings %}<div class="alert alert-danger">⚠️ {{ w }}</div>{% endfor %}
+
+  <div class="grid">
+    <div class="card"><div class="stat-label">Członkowie</div><div class="stat">{{ "{:,}".format(g.members or 0).replace(",", " ") }}</div>
+      <div class="meta">online: <b>{{ "{:,}".format(g.online or 0).replace(",", " ") }}</b></div></div>
+    <div class="card"><div class="stat-label">Właściciel serwera</div><div class="stat" style="font-size:18px;">{{ g.owner }}</div>
+      <div class="meta">Twój dostęp: <b>{{ {"owner": "właściciel", "admin": "admin", "member": "członek"}.get(g.access, "nie jesteś na serwerze") }}</b></div></div>
+    <div class="card"><div class="stat-label">Gracze</div><div class="stat">{{ activity.roster }}</div>
+      <div class="meta">w rosterze klanów · powiązanych z Discordem: <b>{{ activity.roster_linked }}</b></div></div>
+    <div class="card"><div class="stat-label">Członkowie z kontami</div><div class="stat">{{ activity.linked_people }}</div>
+      <div class="meta">kont CoC: <b>{{ activity.linked_accounts }}</b> · /follow: <b>{{ activity.follows }}</b></div></div>
+  </div>
+
+  <div class="grid-2">
+    <div>
+      <h2>Funkcje bota na tym serwerze</h2>
+      {% if checks %}
+      <table class="stats-table">
+        <thead><tr><th>Funkcja</th><th>Kanał / rola</th><th>Stan</th></tr></thead>
+        <tbody>
+        {% for c in checks %}
+          <tr>
+            <td>{{ c.label }}{% if c.extra %}<div class="muted-small">{{ c.extra }}</div>{% endif %}</td>
+            <td>{{ c.target }}</td>
+            <td>{% if c.ok %}<span class="pill ok">ok</span>{% else %}<span class="pill bad">{{ c.note }}</span>{% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <div class="card meta">Nic nie jest skonfigurowane (brak kanałów, ról, X feed i paneli).</div>
+      {% endif %}
+      <div class="meta" style="margin-top:10px;">
+        Webhook nowych graczy: <b>{{ "ustawiony" if g.webhook else "brak" }}</b>{% if g.notify_new %} (włączony){% endif %} ·
+        grupy subskrypcji: <b>{{ g.sub_groups }}</b>
+      </div>
+    </div>
+
+    <div>
+      <h2>Uprawnienia bota</h2>
+      <div class="card">
+        {% for name, ok in guild_perms %}
+          <div class="chan"><span class="n">{{ name }}</span>{% if ok %}<span class="pill ok">tak</span>{% else %}<span class="pill off">nie</span>{% endif %}</div>
+        {% endfor %}
+        <p class="muted-small" style="margin-top:8px;">Najwyższa rola bota: pozycja {{ g.bot_top_role }} z {{ g.roles_count }} ról.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div>
+      <h2>Klany ({{ clans|length }})</h2>
+      {% if clans %}
+      <table class="stats-table">
+        <thead><tr><th>Klan</th><th>Kategoria</th><th class="num">Roster</th></tr></thead>
+        <tbody>
+        {% for c in clans %}
+          <tr><td>{{ c.name }} <span class="muted-small">{{ c.tag }}</span></td><td>{{ c.category }}</td><td class="num">{{ c.roster }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}<div class="card meta">Brak dodanych klanów.</div>{% endif %}
+    </div>
+
+    <div>
+      <h2>Kanały ({{ g.channels_count }})</h2>
+      <div class="card" style="max-height:420px; overflow:auto;">
+        {% for cat, chans in groups %}
+          <div class="cat">{{ cat }}</div>
+          {% for ch in chans %}
+            <div class="chan {{ '' if ch.view else 'hidden' }}">
+              <span class="n"># {{ ch.name }}</span>
+              {% if not ch.view %}<span class="muted-small">bot nie widzi</span>
+              {% elif not ch.send %}<span class="muted-small">tylko odczyt</span>
+              {% else %}<span class="muted-small">✓</span>{% endif %}
+            </div>
+          {% endfor %}
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+
+  <h2>Ostatnie wpisy bota w kanale logów</h2>
+  <p class="muted-small" style="margin-bottom:10px;">Tylko wiadomości wysłane przez samego bota — panel nie czyta rozmów członków.</p>
+  {% if log_posts %}
+    {% for p in log_posts %}
+      <div class="post">
+        <div class="t">{{ p.time }} UTC</div>
+        {% if p.content %}<div class="c">{{ p.content }}</div>{% endif %}
+        {% for e in p.embeds %}
+          {% if e.title %}<div class="et">{{ e.title }}</div>{% endif %}
+          {% if e.description %}<div class="ed">{{ e.description }}</div>{% endif %}
+        {% endfor %}
+      </div>
+    {% endfor %}
+  {% else %}
+    <div class="card meta">{{ log_note }}</div>
+  {% endif %}
+
+  <div class="danger-zone">
+    <h2>Opuść serwer</h2>
+    <p class="meta">Bot wyjdzie z serwera <b>{{ g.name }}</b>. Dane w bazie (klany, konfiguracja, powiązania) zostają; ktoś z serwera może bota zaprosić ponownie.
+      Wpisz dokładną nazwę serwera, aby potwierdzić.</p>
+    <form method="post" action="/admin/servers/{{ g.id }}/leave" style="display:flex; gap:10px; margin-top:12px; flex-wrap:wrap;"
+          onsubmit="return confirm('Na pewno? Bot opuści ten serwer.');">
+      <input type="text" name="confirm_name" placeholder="{{ g.name }}" autocomplete="off" style="width:320px;">
+      <button class="btn btn-danger" type="submit">Opuść serwer</button>
+    </form>
+  </div>
+</div>
+{% endblock %}
