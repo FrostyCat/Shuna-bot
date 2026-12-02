@@ -39,6 +39,7 @@ bot = ShunaBot(
 
 COGS = [
     "cogs.legend",
+    "cogs.legend_follow",
     "cogs.link",
     "cogs.player",
     "cogs.army",

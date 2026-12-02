@@ -157,6 +157,27 @@ class LegendDayRolePanel(Base):
     )
 
 
+class LegendFollow(Base):
+    """A Discord user following a Legend League player: the bot DMs them each new battle."""
+    __tablename__ = "legend_follows"
+
+    id = Column(Integer, primary_key=True)
+    discord_id = Column(String, nullable=False, index=True)
+    player_tag = Column(String, nullable=False, index=True)
+    events = Column(String, nullable=False, default="both")   # "defense" | "attack" | "both"
+    # battleTimestamp (UTC) of the newest battle already handled for this follow
+    last_notified_at = Column(DateTime, nullable=False)
+    # JSON list of battle keys handled within the lookback window. battleTimestamp is the
+    # battle START, but a battle enters the battlelog when it ENDS, so an older battle can
+    # appear after a newer one: a timestamp cursor alone would skip it.
+    recent_keys = Column(Text, nullable=False, default="[]", server_default="[]")
+    created_at = Column(DateTime, default=lambda: datetime.now(UTC))
+
+    __table_args__ = (
+        UniqueConstraint("discord_id", "player_tag", name="uq_legend_follow"),
+    )
+
+
 class SubscriptionGroup(Base):
     __tablename__ = "subscription_groups"
 
