@@ -78,7 +78,17 @@ def _dc_forget():
 
 
 def _bot_guilds() -> list[dict]:
-    return _dc_get("/users/@me/guilds", ttl=60, params={"with_counts": "true", "limit": 200})
+    """All servers of the bot (the endpoint pages at 200)."""
+    out, after = [], None
+    while True:
+        params = {"with_counts": "true", "limit": 200}
+        if after:
+            params["after"] = after
+        page = _dc_get("/users/@me/guilds", ttl=60, params=params)
+        out += page
+        if len(page) < 200:
+            return out
+        after = page[-1]["id"]
 
 
 def _bot_id() -> str:
@@ -212,6 +222,11 @@ def admin_server(guild_id):
 
     bot_roles = bot_member.get("roles", [])
     base = _base_perms(guild, bot_roles, bot_id)
+    timeout_until = bot_member.get("communication_disabled_until")
+    timed_out = bool(timeout_until) and datetime.fromisoformat(timeout_until) > datetime.now(UTC) \
+        and not base & P_ADMIN
+    if timed_out:   # a timed-out member keeps only view + read history
+        base &= P_VIEW | P_HISTORY
     roles = {r["id"]: r for r in guild.get("roles", [])}
     bot_top = max((roles[r]["position"] for r in bot_roles if r in roles), default=0)
     ch_by_id = {c["id"]: c for c in channels}
@@ -234,7 +249,10 @@ def admin_server(guild_id):
             return {"label": label, "target": f"@{rid}", "ok": False, "note": "rola nie istnieje (usunięta?)", "extra": extra}
         return {"label": label, "target": "@" + role["name"], "ok": True, "note": "ok", "extra": extra}
 
-    member_ids = [m["id"] for m in current_app.config["GUILD_MEMBERS"](guild_id)]
+    try:
+        member_ids = [m["id"] for m in current_app.config["GUILD_MEMBERS"](guild_id)]
+    except requests.RequestException:
+        member_ids = []
     db = DBSession()
     try:
         cfg = db.query(GuildConfig).filter_by(guild_id=guild_id).first()
@@ -284,8 +302,12 @@ def admin_server(guild_id):
         checks.append(r)
         checks.append(ch_check("Legend Day: kanał panelu", p.channel_id, extra=r["target"]))
     warnings = [f"{c['label']} {c['target']}: {c['note']}" for c in checks if not c["ok"]]
-    if member_ids and len(member_ids) >= 1000:
-        warnings.append("Statystyki aktywności liczone z pierwszych 1000 członków.")
+    if timed_out:
+        warnings.append(f"Bot ma timeout do {timeout_until[:16].replace('T', ' ')} UTC — nie może nic wysyłać.")
+    member_count = guild.get("approximate_member_count") or 0
+    if not member_ids and member_count:
+        warnings.append("Nie udało się pobrać listy członków — statystyki aktywności pokazują 0.")
+    activity_note = "Statystyki członków liczone z pierwszych 1000 osób na serwerze." if member_count > 1000 else ""
 
     # Channel overview: names and what the bot can do there, grouped by category.
     cats = {c["id"]: c for c in channels if c["type"] == CATEGORY}
@@ -350,7 +372,7 @@ def admin_server(guild_id):
                 "roster": roster_counts.get(c.id, 0)} for c in gclans],
         activity={"roster": len(roster_tags), "roster_linked": roster_linked, "linked_accounts": linked_accounts,
                   "linked_people": linked_people, "follows": follows, "sampled": len(member_ids)},
-        groups=group_list, log_posts=log_posts, log_note=log_note,
+        groups=group_list, log_posts=log_posts, log_note=log_note, activity_note=activity_note,
     )
 
 

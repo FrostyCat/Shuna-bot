@@ -68,6 +68,7 @@
     <div class="card"><div class="stat-label">Członkowie z kontami</div><div class="stat">{{ activity.linked_people }}</div>
       <div class="meta">kont CoC: <b>{{ activity.linked_accounts }}</b> · /follow: <b>{{ activity.follows }}</b></div></div>
   </div>
+  {% if activity_note %}<p class="muted-small" style="margin:-14px 0 22px;">{{ activity_note }}</p>{% endif %}
 
   <div class="grid-2">
     <div>
