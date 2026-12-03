@@ -286,8 +286,6 @@ def admin_server(guild_id):
         checks.append(ch_check("Kanał logów", cfg.log_channel_id))
     if cfg and cfg.stats_channel_id:
         checks.append(ch_check("Kanał statystyk", cfg.stats_channel_id))
-    if cfg and cfg.clan_member_role_id:
-        checks.append(role_check("Rola członka klanu", cfg.clan_member_role_id))
     if cfg and cfg.staff_role_id:
         checks.append(role_check("Rola staff", cfg.staff_role_id))
     if xcfg and xcfg.mention_role_id:
