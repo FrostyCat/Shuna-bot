@@ -33,6 +33,17 @@ def is_legend(league_tier: str | None) -> bool:
     return league_tier in LEGEND_TIERS
 
 
+def is_gone(player) -> bool:
+    """The CoC API answered 404 for this tag since its last successful refresh: the account was
+    banned or deleted. Its stored league / trophies are frozen from before that, so stats skip it."""
+    return (player.not_found_count or 0) > 0
+
+
+def is_active_legend(player) -> bool:
+    """In a Legend League tier according to the last refresh, and the account still exists."""
+    return is_legend(player.league_tier) and not is_gone(player)
+
+
 # Battle types stored from the battlelog: Legend League I fights are "legend",
 # Legend League II/III fights are "ranked". Army stats use "legend" only.
 STORED_BATTLE_TYPES = ("legend", "ranked")
@@ -414,7 +425,8 @@ async def refresh_all_players(concurrency: int = 10, sleep: float = 0.0, mode: s
     mode: "priority" = Legend I + our own players (they need battlelogs);
           "rest"     = everyone else (profile only: league / TH / trophies);
           "all"      = both.
-    Tags with NOT_FOUND_SKIP_AFTER consecutive 404s are skipped unless recheck_dead.
+    Tags with NOT_FOUND_SKIP_AFTER consecutive 404s are skipped unless recheck_dead
+    (with mode="rest", recheck_dead also re-checks dead tags of the priority set).
     run_while: if given, each player waits until the event is set (lets a running
     long pass pause while a priority pass has the whole request budget)."""
     label = "refresh_players" if mode == "all" else f"refresh_players:{mode}"
@@ -429,7 +441,9 @@ async def refresh_all_players(concurrency: int = 10, sleep: float = 0.0, mode: s
             if mode == "priority":
                 q = q.filter(priority)
             elif mode == "rest":
-                q = q.filter(~priority)
+                # The priority pass never re-checks dead tags, so the weekly re-check covers them here.
+                q = q.filter(or_(~priority, Player.not_found_count >= NOT_FOUND_SKIP_AFTER)
+                             if recheck_dead else ~priority)
             if not recheck_dead:
                 q = q.filter(Player.not_found_count < NOT_FOUND_SKIP_AFTER)
             return [t for (t,) in q.all()], own

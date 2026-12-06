@@ -10,7 +10,8 @@ from sqlalchemy import case, func
 from coc_api import get_clan, get_clan_members, get_player, get_player_profile
 from db import Session
 from models import Attack, Clan, GuildClan, LegendDayRolePanel, Player
-from helpers import WARSAW, add_player_to_db, fetch_player_attacks, is_legend, is_legend_i, legend_day_start
+from helpers import (WARSAW, add_player_to_db, fetch_player_attacks, is_active_legend, is_legend, is_legend_i,
+                     legend_day_start)
 from utils.legend_card import LegendCardData, LegendCardRow, render_legend_card
 from utils.table_embeds import fit_one_message, send_embeds, table_embeds
 
@@ -713,7 +714,7 @@ def _legend_day_role_rows(discord_ids: list[str], start, end):
                 unlinked_ids.add(du.discord_id)
                 continue
             for player in du.players:
-                if is_legend(player.league_tier):
+                if is_active_legend(player):     # banned / deleted accounts keep a frozen Legend tier
                     legend_players.append(player)
 
         player_ids = [p.id for p in legend_players]
@@ -866,7 +867,7 @@ class LegendCog(discord.Cog):
         start, end = get_day_window(0)
         rows = []
         for player in discord_user.players:
-            if not is_legend(player.league_tier):
+            if not is_active_legend(player):
                 continue
             attacks = session.query(Attack).filter(
                 Attack.player_id == player.id,
@@ -1060,7 +1061,7 @@ class LegendCog(discord.Cog):
             if is_first_day(player):
                 first_day_players.append(player.name)
                 continue
-            if not is_legend(player.league_tier):
+            if not is_active_legend(player):
                 continue
             attacks = session.query(Attack).filter(
                 Attack.player_id == player.id,
@@ -1207,6 +1208,7 @@ class LegendCog(discord.Cog):
          .filter(
              DiscordUser.discord_id.in_(discord_ids),
              Attack.is_attack == True,
+             Player.not_found_count == 0,     # skip banned / deleted accounts (see helpers.is_gone)
          )
         if season_start:
             q = q.filter(Attack.created_at >= season_start, Attack.created_at < season_end)
