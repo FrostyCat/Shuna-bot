@@ -212,6 +212,7 @@ def require_guild(guild_id: str):
 
 from web_admin import admin_bp  # noqa: E402  (registered after `app` is configured)
 import web_admin_servers  # noqa: E402,F401  (adds the /admin/servers routes to admin_bp)
+import web_admin_commands  # noqa: E402,F401  (adds /admin/commands: slash command usage stats)
 
 def reset_bot_guild_cache():
     global _bot_guild_cache

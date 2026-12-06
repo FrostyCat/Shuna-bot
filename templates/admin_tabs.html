@@ -8,4 +8,5 @@
 <nav class="admin-tabs">
   <a href="/admin" class="{{ 'active' if request.path == '/admin' else '' }}">Status</a>
   <a href="/admin/servers" class="{{ 'active' if request.path.startswith('/admin/servers') else '' }}">Serwery</a>
+  <a href="/admin/commands" class="{{ 'active' if request.path.startswith('/admin/commands') else '' }}">Komendy</a>
 </nav>

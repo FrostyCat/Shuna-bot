@@ -1,6 +1,6 @@
 import asyncio
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 
 import discord
 from discord.ext import commands
@@ -84,8 +84,46 @@ async def on_resumed():
     print("INFO: Bot reconnected to Discord")
 
 
+def _save_command_use(name: str, guild_id: int | None, ok: bool, error: str | None = None):
+    from models import CommandUse
+    session = Session()
+    try:
+        session.add(CommandUse(created_at=datetime.now(UTC).replace(tzinfo=None), command=name[:100],
+                               guild_id=str(guild_id) if guild_id else None, ok=ok,
+                               error=(error or None) and error[:120]))
+        session.commit()
+    except Exception as e:      # statistics must never break a command
+        session.rollback()
+        print(f"[command_use] not saved: {e!r}"[:300])
+    finally:
+        session.close()
+
+
+def _record_command(ctx, ok: bool, error: BaseException | None = None):
+    cmd = getattr(ctx, "command", None)
+    name = getattr(cmd, "qualified_name", None) or getattr(cmd, "name", None)
+    if not name:
+        return
+    err = None
+    if error is not None:
+        inner = getattr(error, "original", None) or error   # ApplicationCommandInvokeError wraps the real one
+        err = type(inner).__name__
+    task = asyncio.create_task(asyncio.to_thread(_save_command_use, name, getattr(ctx, "guild_id", None), ok, err))
+    _pending_saves.add(task)
+    task.add_done_callback(_pending_saves.discard)
+
+
+_pending_saves: set = set()
+
+
 @bot.event
-async def on_application_command_error(_ctx, error):
+async def on_application_command_completion(ctx):
+    _record_command(ctx, ok=True)
+
+
+@bot.event
+async def on_application_command_error(ctx, error):
+    _record_command(ctx, ok=False, error=error)
     if isinstance(error, discord.errors.NotFound) and getattr(error, 'code', None) == 10062:
         return  # interaction expired (autocomplete timeout) — harmless
     raise error

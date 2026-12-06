@@ -252,3 +252,16 @@ class GuildConfig(Base):
     stats_channel_id = Column(String, nullable=True)
     notify_new_players = Column(Boolean, default=False, nullable=False, server_default="false")
     notify_webhook_url = Column(String, nullable=True)
+
+
+class CommandUse(Base):
+    """One slash command run, for usage statistics in the owner panel. Deliberately no user id:
+    only which command, on which server, when, and whether it worked."""
+    __tablename__ = "command_uses"
+
+    id = Column(Integer, primary_key=True)
+    created_at = Column(DateTime, nullable=False, index=True)     # UTC, naive
+    command = Column(String(100), nullable=False, index=True)     # e.g. "legendday", "clan add"
+    guild_id = Column(String(25), nullable=True)                  # None = DM
+    ok = Column(Boolean, nullable=False, default=True)
+    error = Column(String(120), nullable=True)                    # exception type when it failed

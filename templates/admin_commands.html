@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block title %}Komendy — Panel właściciela{% endblock %}
+
+{% block head %}
+<style>
+  .container { max-width: 1180px; }
+  .muted-small { font-size: 12px; color: var(--muted2); }
+  .periods { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 20px; }
+  .periods a { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); font-size: 13px; font-weight: 600; }
+  .periods a.on { border-color: var(--pink); color: var(--text); }
+  .cards { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); margin-bottom: 24px; }
+  .stat { font-size: 26px; font-weight: 800; color: #fff; }
+  .stat-label { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted2); }
+  .stats-table td.num, .stats-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  /* share of uses: one series, one hue, thin bar anchored left with a rounded data end */
+  .share { position: relative; height: 8px; border-radius: 0 4px 4px 0; background: var(--pink); min-width: 2px; }
+  .share-cell { width: 34%; }
+  .cmd { font-family: Consolas, "Cascadia Mono", monospace; color: #fff; }
+  .pill { font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
+  .pill.bad { background: rgba(225,29,72,0.15); color: #f87171; border: 1px solid rgba(225,29,72,0.35); }
+  /* daily uses, last 14 days */
+  .days { display: grid; grid-template-columns: repeat(14, 1fr); gap: 2px; align-items: end; height: 140px;
+          padding: 8px 0 0; border-bottom: 1px solid var(--border); }
+  .day { position: relative; height: 100%; display: flex; align-items: flex-end; cursor: default; }
+  .day .bar { width: 100%; max-width: 36px; margin: 0 auto; background: var(--pink); border-radius: 4px 4px 0 0; min-height: 0; }
+  .day:hover .bar { filter: brightness(1.25); }
+  .day .tip { display: none; position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%);
+              background: var(--bg3); border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px;
+              font-size: 12px; white-space: nowrap; color: var(--text); z-index: 2; }
+  .day:hover .tip { display: block; }
+  .day-labels { display: grid; grid-template-columns: repeat(14, 1fr); gap: 2px; font-size: 11px; color: var(--muted2); text-align: center; margin-top: 4px; }
+  .grid-2 { display: grid; gap: 16px; grid-template-columns: 2fr 1fr; }
+  @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } .share-cell { width: 25%; } }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container">
+  {% include "admin_tabs.html" %}
+  <h1>Użycie komend</h1>
+  <p class="muted-small" style="margin-bottom:6px;">Każde użycie komendy slash: nazwa, serwer, czas i czy się udała. Bez informacji, kto jej użył.
+    {% if first %}Dane od {{ first.strftime('%Y-%m-%d %H:%M') }} UTC.{% else %}Jeszcze nikt nie użył komendy od włączenia statystyk.{% endif %}</p>
+  {% if guild %}<p>Serwer: <b>{{ guild_name }}</b> · <a href="?p={{ period }}">wszystkie serwery</a></p>{% endif %}
+
+  <div class="periods">
+    {% for key, label in periods.items() %}
+      <a href="?p={{ key }}{{ '&guild=' ~ guild if guild }}" class="{{ 'on' if key == period }}">{{ label }}</a>
+    {% endfor %}
+  </div>
+
+  <div class="cards">
+    <div class="card"><div class="stat">{{ "{:,}".format(total).replace(",", " ") }}</div><div class="stat-label">użyć ({{ periods[period] }})</div></div>
+    <div class="card"><div class="stat">{{ commands|length }}</div><div class="stat-label">różnych komend</div></div>
+    <div class="card"><div class="stat">{{ commands|sum(attribute='errors') }}</div><div class="stat-label">błędów</div></div>
+    {% if not guild %}<div class="card"><div class="stat">{{ servers|length }}{% if servers|length == 25 %}+{% endif %}</div><div class="stat-label">serwerów</div></div>{% endif %}
+  </div>
+
+  <h2>Ostatnie 14 dni</h2>
+  <div class="card" style="margin-bottom:24px;">
+    <div class="days" role="img" aria-label="Użycia komend dziennie, ostatnie 14 dni">
+      {% for d in daily %}
+        <div class="day"><div class="bar" style="height: {{ (d.uses / daily_top * 100) if daily_top else 0 }}%;"></div>
+          <span class="tip">{{ d.day.strftime('%d.%m') }}: <b>{{ d.uses }}</b> użyć</span></div>
+      {% endfor %}
+    </div>
+    <div class="day-labels">{% for d in daily %}<span>{{ d.day.strftime('%d.%m') if loop.first or loop.last or loop.index0 % 3 == 0 else '' }}</span>{% endfor %}</div>
+    <p class="muted-small" style="margin:8px 0 0;">Najwięcej: {{ daily_top }} dziennie. Najedź na słupek, żeby zobaczyć liczbę.</p>
+  </div>
+
+  <div class="grid-2">
+    <div>
+      <h2>Komendy</h2>
+      <table class="stats-table">
+        <thead><tr><th>Komenda</th><th class="num">Użycia</th><th class="share-cell"></th><th class="num">Serwery</th><th class="num">Błędy</th><th>Ostatnio</th></tr></thead>
+        <tbody>
+        {% for c in commands %}
+          <tr>
+            <td class="cmd">/{{ c.name }}</td>
+            <td class="num"><b>{{ c.uses }}</b> <span class="muted-small">{{ '%.0f' % (c.uses / total * 100) }}%</span></td>
+            <td class="share-cell"><div class="share" style="width: {{ (c.uses / top * 100) if top else 0 }}%;" title="{{ c.uses }} użyć"></div></td>
+            <td class="num">{{ c.servers }}</td>
+            <td class="num">{% if c.errors %}<span class="pill bad">{{ c.errors }}</span>{% else %}0{% endif %}</td>
+            <td class="muted-small">{{ c.last.strftime('%Y-%m-%d %H:%M') }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="6" class="muted-small">Brak użyć w tym okresie.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if not guild %}
+    <div>
+      <h2>Serwery</h2>
+      <table class="stats-table">
+        <thead><tr><th>Serwer</th><th class="num">Użycia</th></tr></thead>
+        <tbody>
+        {% for s in servers %}
+          <tr><td><a href="?p={{ period }}&guild={{ s.id }}">{{ s.name }}</a></td><td class="num">{{ s.uses }}</td></tr>
+        {% else %}
+          <tr><td colspan="2" class="muted-small">—</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% if servers|length == 25 %}<p class="muted-small">Pokazane 25 najaktywniejszych.</p>{% endif %}
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
