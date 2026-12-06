@@ -10,7 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from coc_api import (
     get_battlelog, get_player, get_player_status, get_current_war_status, get_cwl_group_status,
-    get_cwl_war, get_clan_war_league, get_clan_members, get_top_clans,
+    get_cwl_war, get_clan_war_league, get_clan_members, get_top_clans, ranks_known,
 )
 from db import Session
 from models import Attack, Clan, GuildClan, GuildConfig, Player, WarAttack
@@ -363,6 +363,7 @@ async def refresh_one_player(tag: str, sem: asyncio.Semaphore, sleep: float = 0.
         try:
             # All API calls first; the DB transaction below then lasts milliseconds instead
             # of spanning HTTP round trips (long transactions caused lock timeouts).
+            read_at = datetime.now(UTC).replace(tzinfo=None)   # season_trophies are as of (at most) now
             status, data = await get_player_status(tag)
             if status == 404:
                 await asyncio.to_thread(_mark_not_found, tag)
@@ -375,7 +376,7 @@ async def refresh_one_player(tag: str, sem: asyncio.Semaphore, sleep: float = 0.
             battles = None
             if is_legend_i(tier) or (is_legend(tier) and tag in own_tags):
                 battles = await get_battlelog(tag)
-            await asyncio.to_thread(_store_player_refresh, tag, data, battles)
+            await asyncio.to_thread(_store_player_refresh, tag, data, battles, read_at, ranks_known())
         except Exception as e:
             print(f"Error for {tag}: {e}")
         if sleep:
@@ -392,15 +393,19 @@ def _mark_not_found(tag: str):
         session.close()
 
 
-def _store_player_refresh(tag: str, data: tuple, battles: list[dict] | None):
+def _store_player_refresh(tag: str, data: tuple, battles: list[dict] | None,
+                          read_at: datetime | None = None, rank_known: bool = True):
     session = Session()
     try:
         player = session.query(Player).filter_by(tag=tag).first()
         if not player:
             return
-        player.current_rank = data[3]
+        if rank_known:      # while the ranking can't be fetched, keep the last known rank
+            player.current_rank = data[3]
         if data[2] is not None:
             player.season_trophies = data[2]
+            # battles after this moment may not be in season_trophies yet (tables add them)
+            player.trophies_at = read_at or datetime.now(UTC).replace(tzinfo=None)
         if data[4] is not None:
             player.th_level = data[4]
         player.league_tier = data[5]
@@ -467,7 +472,9 @@ async def snapshot_ranks():
         session = Session()
         try:
             count = (session.query(Player)
-                     .filter(Player.current_rank.isnot(None))
+                     # also copies None: a player who fell out of the top 200 must not keep
+                     # an old start rank (the card would compare against it for days)
+                     .filter(Player.initial_rank.is_distinct_from(Player.current_rank))
                      .update({Player.initial_rank: Player.current_rank}, synchronize_session=False))
             session.commit()
             return count

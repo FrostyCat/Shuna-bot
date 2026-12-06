@@ -1,6 +1,6 @@
 import discord
 
-from coc_api import get_player_profile
+from coc_api import get_player_profile, global_rank
 from db import Session
 from models import DiscordUser, Player
 
@@ -35,7 +35,7 @@ async def tag_autocomplete(ctx: discord.AutocompleteContext):
     return choices
 
 
-def build_player_profile_embed(tag: str, data: dict, discord_user) -> discord.Embed:
+def build_player_profile_embed(tag: str, data: dict, discord_user, rank: int | None = None) -> discord.Embed:
     name = data.get("name", "?")
     th = data.get("townHallLevel", "?")
     trophies = data.get("trophies", 0)
@@ -47,7 +47,7 @@ def build_player_profile_embed(tag: str, data: dict, discord_user) -> discord.Em
     legend_trophies = legend_stats.get("legendTrophies")
     current_season = legend_stats.get("currentSeason", {})
     season_trophies = current_season.get("trophies")
-    season_rank = current_season.get("rank")
+    season_rank = current_season.get("rank") or rank   # the API dropped it here; see coc_api.global_rank
 
     clan = data.get("clan")
     if clan:
@@ -115,7 +115,7 @@ class PlayerCog(discord.Cog):
         discord_user = player.discord_user if player else None
         session.close()
 
-        embed = build_player_profile_embed(tag, data, discord_user)
+        embed = build_player_profile_embed(tag, data, discord_user, rank=await global_rank(data.get("tag", tag)))
         await ctx.followup.send(embed=embed)
 
 

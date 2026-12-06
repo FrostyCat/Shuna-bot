@@ -125,23 +125,88 @@ async def get_player_profile(tag: str) -> dict | None:
     return await _get(f"{BASE_URL}/players/{tag}")
 
 
+# The /players endpoint stopped returning legendStatistics.currentSeason.rank (the league rework),
+# so the rank now comes from the global Legend ranking. The API only lists the top 200 there:
+# anyone below that has no rank we can know (None).
+RANKS_TTL = 600.0            # seconds between ranking fetches (it changes after every battle)
+RANKS_RETRY = 60.0           # after a failed fetch, wait this long before trying again
+RANKS_MAX_AGE = 3600.0       # older than this, the last good ranking counts as unknown
+_ranks: dict = {"checked": float("-inf"), "ok_at": float("-inf"), "by_tag": {}}
+_ranks_lock: asyncio.Lock | None = None
+_ranks_lock_loop: asyncio.AbstractEventLoop | None = None
+_LEGEND_I = ("Legend I", "Legend League I")    # only they can be in the global Legend ranking
+
+
+async def global_ranks() -> dict[str, int] | None:
+    """tag -> global Legend rank (top 200), refreshed every RANKS_TTL. None = unknown right now
+    (fetch failing for over RANKS_MAX_AGE). A failed fetch is retried after RANKS_RETRY, never
+    once per caller, so a ranking outage costs one request a minute, not one per player."""
+    global _ranks_lock, _ranks_lock_loop
+    loop = asyncio.get_running_loop()
+    if _ranks_lock is None or _ranks_lock_loop is not loop:     # bot and worker run their own loops
+        _ranks_lock, _ranks_lock_loop = asyncio.Lock(), loop
+
+    def current():
+        return _ranks["by_tag"] if time.monotonic() - _ranks["ok_at"] < RANKS_MAX_AGE else None
+
+    def due():
+        now = time.monotonic()
+        wait = RANKS_TTL if _ranks["checked"] == _ranks["ok_at"] else RANKS_RETRY
+        return now - _ranks["checked"] >= wait
+
+    if not due():
+        return current()
+    async with _ranks_lock:
+        if not due():
+            return current()
+        now = time.monotonic()
+        _ranks["checked"] = now
+        try:
+            data = await _get(f"{BASE_URL}/locations/global/rankings/players?limit=200")
+        except Exception:
+            data = None
+        if data is not None and isinstance(data.get("items"), list):   # [] is a valid (empty) ranking
+            _ranks.update(ok_at=now, by_tag={i["tag"]: i["rank"] for i in data["items"] if i.get("rank")})
+        return current()
+
+
+def ranks_known() -> bool:
+    """False while the ranking can't be fetched: callers then keep the ranks they stored before."""
+    return time.monotonic() - _ranks["ok_at"] < RANKS_MAX_AGE
+
+
+async def global_rank(tag: str) -> int | None:
+    try:
+        ranks = await global_ranks()
+    except Exception:
+        return None
+    return ranks.get(tag) if ranks else None
+
+
+async def _with_rank(t: tuple | None) -> tuple | None:
+    if not t:
+        return t
+    rank = await global_rank(t[0]) if t[5] in _LEGEND_I else None
+    return t[:3] + (rank,) + t[4:]
+
+
 async def get_player_status(tag) -> tuple[int, tuple | None]:
     """(http_status, get_player tuple). Lets callers tell a deleted/banned tag (404)
     from a transient failure."""
     status, data = await _request("GET", f"{BASE_URL}/players/{tag.replace('#', '%23')}")
-    return status, (_player_tuple(data) if data else None)
+    return status, (await _with_rank(_player_tuple(data)) if data else None)
 
 
 async def get_player(tag):
     tag = tag.replace("#", "%23")
     data = await _get(f"{BASE_URL}/players/{tag}")
-    return _player_tuple(data) if data else None
+    return await _with_rank(_player_tuple(data)) if data else None
 
 
 def _player_tuple(data: dict):
     current_season = data.get("legendStatistics", {}).get("currentSeason", {})
     season_trophies = current_season.get("trophies")
-    rank = current_season.get("rank")
+    rank = current_season.get("rank")      # no longer sent by the API; get_player fills it in
     league_tier = data.get("leagueTier", {}).get("name", "")
     if season_trophies is None:
         season_trophies = data.get("trophies")

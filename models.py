@@ -26,6 +26,7 @@ class Player(Base):
     th_level = Column(Integer, nullable=True)
     league_tier = Column(String, nullable=True)
     season_trophies = Column(Integer, nullable=True)
+    trophies_at = Column(DateTime, nullable=True)     # when season_trophies was read from the API (UTC)
     is_verified = Column(Boolean, default=False, nullable=False, server_default="false")
     verified_at = Column(DateTime, nullable=True)
     # Consecutive 404s from /players (deleted or banned account); reset on success.

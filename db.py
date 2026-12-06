@@ -25,6 +25,7 @@ Session = sessionmaker(bind=engine, autoflush=False)
 _MIGRATIONS = [
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS league_tier VARCHAR",
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS season_trophies INTEGER",
+    "ALTER TABLE players ADD COLUMN IF NOT EXISTS trophies_at TIMESTAMP",
     "ALTER TABLE attacks ADD COLUMN IF NOT EXISTS army_share_code VARCHAR",
     "ALTER TABLE attacks ADD COLUMN IF NOT EXISTS battle_type VARCHAR",
     "ALTER TABLE attacks ADD COLUMN IF NOT EXISTS opponent_name VARCHAR",

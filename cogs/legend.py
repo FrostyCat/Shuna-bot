@@ -741,8 +741,8 @@ def _legend_day_role_rows(discord_ids: list[str], start, end):
             atk = sum(a.trophies for a in attacks)
             deff = sum(d.trophies for d in defenses)
             net = atk + deff
-            init = (player.season_trophies - net) if player.season_trophies is not None else None
-            rows.append((player.name, player.tag, atk, deff, net, init, player.season_trophies, player.initial_rank, len(attacks), len(defenses)))
+            init, cur = _row_trophies(player, attacks + defenses, session, start)
+            rows.append((player.name, player.tag, atk, deff, net, init, cur, player.initial_rank, len(attacks), len(defenses)))
 
         return rows, unlinked_ids
     finally:
@@ -750,9 +750,35 @@ def _legend_day_role_rows(discord_ids: list[str], start, end):
 
 
 def _filter_sort_rows(rows: list) -> list:
+    """Drop rows without trophies; highest CURRENT trophies first (then today's net)."""
     rows = [r for r in rows if r[6] is not None and r[6] > 0]
-    rows.sort(key=lambda r: (r[5] if r[5] is not None else 0, r[4]), reverse=True)
+    rows.sort(key=lambda r: (r[6], r[4]), reverse=True)
     return rows
+
+
+def _row_trophies(player, battles, session=None, day_start=None) -> tuple[int | None, int | None]:
+    """(start of day, now) trophies for a table row. season_trophies is the profile value read at
+    player.trophies_at; battles pulled after that (button refreshes, /follow) aren't in it yet,
+    so they are added on top. Start = now - today's net. If the profile was read before today's
+    reset, yesterday's battles after that read are added too (looked up with session)."""
+    cur = player.season_trophies
+    if cur is None:
+        return None, None
+    at = _aware(player.trophies_at)
+    if at is not None:
+        cur += sum(b.trophies or 0 for b in battles if _aware(b.created_at) > at)
+        if session is not None and day_start is not None and at < _aware(day_start):
+            earlier = (session.query(func.coalesce(func.sum(Attack.trophies), 0))
+                       .filter(Attack.player_id == player.id, Attack.created_at > at.replace(tzinfo=None),
+                               Attack.created_at < _aware(day_start).replace(tzinfo=None))
+                       .scalar())
+            cur += int(earlier or 0)
+    net = sum(b.trophies or 0 for b in battles)
+    return cur - net, cur
+
+
+def _aware(ts):
+    return ts.replace(tzinfo=UTC) if ts is not None and ts.tzinfo is None else ts
 
 
 def _get_panels(guild_id: str | None = None) -> list[dict]:
@@ -884,8 +910,8 @@ class LegendCog(discord.Cog):
             atk = sum(a.trophies for a in attacks)
             deff = sum(d.trophies for d in defenses)
             net = atk + deff
-            init = (player.season_trophies - net) if player.season_trophies is not None else None
-            rows.append((player.name, player.tag, atk, deff, net, init, player.season_trophies, player.initial_rank, len(attacks), len(defenses)))
+            init, cur = _row_trophies(player, attacks + defenses, session, start)
+            rows.append((player.name, player.tag, atk, deff, net, init, cur, player.initial_rank, len(attacks), len(defenses)))
 
         session.close()
         if not rows:
@@ -1078,8 +1104,8 @@ class LegendCog(discord.Cog):
             atk = sum(a.trophies for a in attacks)
             deff = sum(d.trophies for d in defenses)
             net = atk + deff
-            init = (player.season_trophies - net) if player.season_trophies is not None else None
-            rows.append((player.name, player.tag, atk, deff, net, init, player.season_trophies, player.initial_rank, len(attacks), len(defenses)))
+            init, cur = _row_trophies(player, attacks + defenses, session, start)
+            rows.append((player.name, player.tag, atk, deff, net, init, cur, player.initial_rank, len(attacks), len(defenses)))
 
         session.close()
 
@@ -1087,8 +1113,7 @@ class LegendCog(discord.Cog):
             await ctx.followup.send("❌ No data for this clan's members.")
             return
 
-        rows = [r for r in rows if r[6] is not None and r[6] > 0]
-        rows.sort(key=lambda r: (r[5] if r[5] is not None else 0, r[4]), reverse=True)
+        rows = _filter_sort_rows(rows)
 
         embeds = build_legend_table_embeds(f"📊 Legend Day — {clan.name}", rows)
         if first_day_players and embeds:
