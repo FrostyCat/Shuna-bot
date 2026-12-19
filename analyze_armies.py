@@ -6,6 +6,7 @@ Usage:
   python analyze_armies.py              # analyse and print clusters
   python analyze_armies.py --k 15       # custom cluster count
   python analyze_armies.py --save       # label clusters interactively and save army_clusters.json
+  python analyze_armies.py --save --auto  # save with automatic labels (charts show troop icons)
   python analyze_armies.py --plot       # also show PCA scatter plot
   python analyze_armies.py --days 1     # only attacks from the last 24h
 """
@@ -31,7 +32,7 @@ from sqlalchemy import or_
 from db import Session
 from models import Attack
 from cogs.army import (
-    army_to_vector,
+    army_to_vector, centroid_troops,
     TROOP_DATA, SPELL_DATA, EQUIPMENT_DATA,
     TROOP_IDS, SPELL_IDS, EQUIP_IDS,
 )
@@ -132,7 +133,8 @@ def save_clusters(rows: list[dict]):
         "troop_ids": TROOP_IDS,
         "spell_ids": SPELL_IDS,
         "equip_ids": EQUIP_IDS,
-        "clusters": [{"label": r["label"], "centroid": r["centroid"]} for r in rows],
+        "clusters": [{"label": r["label"], "centroid": r["centroid"], "troops": centroid_troops(r["centroid"])}
+                     for r in rows],
     }
     with open(CLUSTERS_PATH, "w") as f:
         json.dump(data, f, indent=2)
@@ -143,6 +145,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--k",    type=int, default=12)
     parser.add_argument("--save", action="store_true", help="Label clusters and save army_clusters.json")
+    parser.add_argument("--auto", action="store_true",
+                        help="With --save: keep the automatic labels (no questions). Charts show troop icons anyway.")
     parser.add_argument("--plot", action="store_true", help="Show PCA scatter plot")
     parser.add_argument("--days", type=int, default=None, help="Only include attacks from the last N days")
     args = parser.parse_args()
@@ -200,7 +204,11 @@ def main():
     print("\n" + "=" * 65)
 
     if args.save:
-        rows = interactive_label(rows, total)
+        if args.auto:
+            for r in rows:
+                r["label"] = r["auto_label"]
+        else:
+            rows = interactive_label(rows, total)
         save_clusters(rows)
         print("\nRestart the bot to load the new clusters.")
 

@@ -186,6 +186,7 @@ EQUIPMENT_DATA = {
     59: "Electro Fangs",
     60: "Revenge Deck",
     61: "Portal Pendant",
+    63: "Blizzard Axe",
 }
 
 
@@ -203,8 +204,34 @@ _EQUIP_POS = {uid: i for i, uid in enumerate(EQUIP_IDS)}
 
 _CLUSTERS_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "army_clusters.json")
 
-# Loaded cluster centroids: list of {"label": str, "centroid": list[float]}
+# Loaded cluster centroids: list of {"label": str, "centroid": list[float], "troops": list[int]}
 _clusters: list[dict] | None = None
+
+ICON_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "units")
+ICON_MIN_SHARE = 0.15   # a troop gets an icon when it fills at least this share of the army
+ICON_MAX = 3
+
+
+def centroid_troops(centroid) -> list[int]:
+    """Main troop ids of a cluster centroid (largest housing share first)."""
+    shares = [(centroid[_TROOP_POS[uid]] / 0.65, uid) for uid in TROOP_IDS]
+    shares.sort(reverse=True)
+    main = [uid for share, uid in shares if share >= ICON_MIN_SHARE][:ICON_MAX]
+    return main or [shares[0][1]]
+
+
+def category_troops(label: str) -> list[int]:
+    """Troop ids that represent a category label (for icons); [] if unknown."""
+    for c in _clusters or []:
+        if c["label"] == label:
+            return c.get("troops") or centroid_troops(c["centroid"])
+    uid = _TROOP_ID_BY_NAME.get(label)       # heuristic categories are troop names
+    return [uid] if uid is not None else []
+
+
+def troop_icon_path(uid: int) -> str | None:
+    path = os.path.join(ICON_DIR, f"{uid}.png")
+    return path if os.path.exists(path) else None
 
 
 def load_clusters() -> bool:

@@ -11,6 +11,7 @@ try:
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     import matplotlib.patches as mpatches
+    from matplotlib.offsetbox import AnnotationBbox, OffsetImage, TextArea
     HAS_MATPLOTLIB = True
 except ImportError:
     HAS_MATPLOTLIB = False
@@ -19,7 +20,37 @@ from coc_api import get_top_players
 from db import Session
 from helpers import legend_day_start
 from models import Attack, GuildConfig, Player
-from cogs.army import categorize_ml as categorize
+from cogs.army import categorize_ml as categorize, category_troops, troop_icon_path, TROOP_DATA
+
+_ICON_PX = 30          # drawn icon size in points
+_icon_cache: dict = {}
+
+
+def _icon(uid: int):
+    if uid not in _icon_cache:
+        path = troop_icon_path(uid)
+        _icon_cache[uid] = plt.imread(path) if path else None
+    return _icon_cache[uid]
+
+
+def _draw_category_icons(ax, row: int, label: str) -> bool:
+    """Draw the category's main troops as icons left of the bar. False = no icons (keep the text)."""
+    troops = category_troops(label)
+    if not troops:
+        return False
+    for k, uid in enumerate(troops):
+        img = _icon(uid)
+        if img is not None:
+            box = OffsetImage(img, zoom=_ICON_PX / img.shape[1])
+        else:   # no picture for this troop yet: short name instead
+            short = "".join(w[0] for w in TROOP_DATA[uid][0].split())[:3]
+            box = TextArea(short, textprops={"color": "white", "fontsize": 9, "fontweight": "bold"})
+        ab = AnnotationBbox(box, (0, row), xycoords=("axes fraction", "data"),
+                            # main troop leftmost; the group ends right next to the bar
+                            xybox=(-(len(troops) - k - 0.5) * (_ICON_PX + 4) - 6, 0), boxcoords="offset points",
+                            frameon=False, box_alignment=(0.5, 0.5), annotation_clip=False)
+        ax.add_artist(ab)
+    return True
 
 
 def _build_single_chart(data: list, title: str, date_label: str) -> BytesIO:
@@ -64,7 +95,11 @@ def _build_single_chart(data: list, title: str, date_label: str) -> BytesIO:
         ax.barh(range(len(cats)), pcts, color=colors,
                 edgecolor='#1e1f22', linewidth=0.5, height=0.7)
         ax.set_yticks(range(len(cats)))
-        ax.set_yticklabels(cats, color='white', fontsize=10)
+        # Icons of the main troops instead of the category name (name stays if no icon is known).
+        shown = [_draw_category_icons(ax, i, c) for i, c in enumerate(cats)]
+        ax.set_yticklabels(['' if has else c for has, c in zip(shown, cats)], color='white', fontsize=10)
+        if any(shown):
+            ax.tick_params(axis='y', pad=4 + 3 * (_ICON_PX + 4))
         ax.set_xlabel('% of attacks', color='#b5bac1', fontsize=10)
         ax.tick_params(colors='#b5bac1', length=0)
         ax.invert_yaxis()
