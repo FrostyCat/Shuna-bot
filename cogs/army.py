@@ -90,9 +90,11 @@ TROOP_DATA = {
     201: ("Hog Rider Squad",        48,  False),
     202: ("Miner Squad",            48,  False),
     203: ("Healer Squad",           70,  True),
-    204: ("P.E.K.K.A Titan Squad",  46,  False),
+    # PEKKA Titan / Baby Dragon squads get cheaper with level (46->44, 26->24); army codes carry no
+    # levels, so these are the values most Legend players have (checked against full 352 armies).
+    204: ("P.E.K.K.A Titan Squad",  44,  False),
     205: ("Dragons Squad",          85,  False),
-    206: ("Baby Dragon Squad",      26,  False),
+    206: ("Baby Dragon Squad",      24,  False),
 }
 
 SPELL_DATA = {
@@ -204,12 +206,17 @@ _EQUIP_POS = {uid: i for i, uid in enumerate(EQUIP_IDS)}
 
 _CLUSTERS_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "army_clusters.json")
 
-# Loaded cluster centroids: list of {"label": str, "centroid": list[float], "troops": list[int]}
+# Loaded cluster centroids: list of {"label", "centroid", "troops": [troop ids], "equips": [equipment ids]}
 _clusters: list[dict] | None = None
 
-ICON_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "units")
+_ASSETS = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets")
+ICON_DIR = os.path.join(_ASSETS, "units")
+EQUIP_ICON_DIR = os.path.join(_ASSETS, "equipment")
 ICON_MIN_SHARE = 0.15   # a troop gets an icon when it fills at least this share of the army
 ICON_MAX = 3
+EQUIP_MIN_USE = 0.45    # equipment shown when at least ~45% of the cluster's armies bring it ...
+EQUIP_MIN_LIFT = 1.5    # ... and it is used clearly more often than across all armies
+EQUIP_MAX = 3
 
 
 def centroid_troops(centroid) -> list[int]:
@@ -218,6 +225,33 @@ def centroid_troops(centroid) -> list[int]:
     shares.sort(reverse=True)
     main = [uid for share, uid in shares if share >= ICON_MIN_SHARE][:ICON_MAX]
     return main or [shares[0][1]]
+
+
+def centroid_equips(centroid, overall) -> list[int]:
+    """Equipment that sets a cluster apart: common in it and much more common than overall.
+    `overall` is the mean equipment part of all vectors (same layout as the centroid)."""
+    start = len(TROOP_IDS) + len(SPELL_IDS)
+    picks = []
+    for j, uid in enumerate(EQUIP_IDS):
+        use = centroid[start + j] / 0.20 * 8          # share of 8 equipment slots -> fraction of armies
+        base = overall[start + j]
+        lift = centroid[start + j] / base if base > 0 else 0
+        if use >= EQUIP_MIN_USE and lift >= EQUIP_MIN_LIFT:
+            picks.append((lift, uid))
+    picks.sort(reverse=True)
+    return [uid for _, uid in picks[:EQUIP_MAX]]
+
+
+def category_equips(label: str) -> list[int]:
+    for c in _clusters or []:
+        if c["label"] == label:
+            return c.get("equips") or []
+    return []
+
+
+def equip_icon_path(uid: int) -> str | None:
+    path = os.path.join(EQUIP_ICON_DIR, f"{uid}.png")
+    return path if os.path.exists(path) else None
 
 
 def category_troops(label: str) -> list[int]:

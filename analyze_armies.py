@@ -32,7 +32,7 @@ from sqlalchemy import or_
 from db import Session
 from models import Attack
 from cogs.army import (
-    army_to_vector, centroid_troops,
+    army_to_vector, centroid_troops, centroid_equips,
     TROOP_DATA, SPELL_DATA, EQUIPMENT_DATA,
     TROOP_IDS, SPELL_IDS, EQUIP_IDS,
 )
@@ -127,18 +127,42 @@ def interactive_label(rows: list[dict], total: int) -> list[dict]:
     return rows
 
 
-def save_clusters(rows: list[dict]):
+def _unique_labels(clusters: list[dict]) -> None:
+    """Clusters sharing a label would be merged into one chart bar showing only one cluster's
+    equipment. Tell them apart by their top signature equipment (or a number)."""
+    seen: dict[str, int] = {}
+    for c in clusters:
+        seen[c["label"]] = seen.get(c["label"], 0) + 1
+    used = set()
+    for c in clusters:
+        if seen[c["label"]] > 1:
+            base = c["label"]
+            label = f"{base} + {EQUIPMENT_DATA[c['equips'][0]]}" if c["equips"] else base
+            n = 2
+            while label in used:
+                label = f"{base} #{n}"
+                n += 1
+            c["label"] = label
+        used.add(c["label"])
+
+
+def save_clusters(rows: list[dict], overall):
+    clusters = [{"label": r["label"], "centroid": r["centroid"], "troops": centroid_troops(r["centroid"]),
+                 "equips": centroid_equips(r["centroid"], overall)} for r in rows]
+    _unique_labels(clusters)
     data = {
         "k": len(rows),
         "troop_ids": TROOP_IDS,
         "spell_ids": SPELL_IDS,
         "equip_ids": EQUIP_IDS,
-        "clusters": [{"label": r["label"], "centroid": r["centroid"], "troops": centroid_troops(r["centroid"])}
-                     for r in rows],
+        "clusters": clusters,
     }
     with open(CLUSTERS_PATH, "w") as f:
         json.dump(data, f, indent=2)
     print(f"\nSaved {len(rows)} clusters to {CLUSTERS_PATH}")
+    for c in clusters:
+        print(f"  {c['label']:<40} troops {[TROOP_DATA[u][0] for u in c['troops']]}  "
+              f"equipment {[EQUIPMENT_DATA[u] for u in c['equips']]}")
 
 
 def main():
@@ -209,7 +233,7 @@ def main():
                 r["label"] = r["auto_label"]
         else:
             rows = interactive_label(rows, total)
-        save_clusters(rows)
+        save_clusters(rows, X.mean(axis=0).tolist())
         print("\nRestart the bot to load the new clusters.")
 
     if args.plot:

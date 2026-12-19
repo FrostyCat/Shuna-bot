@@ -20,36 +20,54 @@ from coc_api import get_top_players
 from db import Session
 from helpers import legend_day_start
 from models import Attack, GuildConfig, Player
-from cogs.army import categorize_ml as categorize, category_troops, troop_icon_path, TROOP_DATA
+from cogs.army import (categorize_ml as categorize, category_troops, category_equips, troop_icon_path,
+                       equip_icon_path, TROOP_DATA, EQUIPMENT_DATA, EQUIP_MAX, ICON_MAX)
 
-_ICON_PX = 30          # drawn icon size in points
+_ICON_PX = 30          # troop icon size in points
+_EQUIP_PX = 22         # equipment icon size in points
+_EQUIP_W = EQUIP_MAX * (_EQUIP_PX + 3) + 8     # width of the equipment column next to the axis
 _icon_cache: dict = {}
 
 
-def _icon(uid: int):
-    if uid not in _icon_cache:
-        path = troop_icon_path(uid)
-        _icon_cache[uid] = plt.imread(path) if path else None
-    return _icon_cache[uid]
+def _img(path):
+    if path not in _icon_cache:
+        _icon_cache[path] = plt.imread(path) if path else None
+    return _icon_cache[path]
 
 
-def _draw_category_icons(ax, row: int, label: str) -> bool:
-    """Draw the category's main troops as icons left of the bar. False = no icons (keep the text)."""
+def _short(name: str) -> str:
+    return "".join(w[0] for w in name.split())[:3]
+
+
+def _place(ax, row: int, box, x: float):
+    ax.add_artist(AnnotationBbox(box, (0, row), xycoords=("axes fraction", "data"), xybox=(x, 0),
+                                 boxcoords="offset points", frameon=False, box_alignment=(0.5, 0.5),
+                                 annotation_clip=False))
+
+
+def _icon_box(path, size: int, fallback: str, fontsize: int):
+    img = _img(path)
+    if img is not None:
+        return OffsetImage(img, zoom=size / img.shape[1])
+    # no picture yet: short name instead
+    return TextArea(_short(fallback), textprops={"color": "white", "fontsize": fontsize, "fontweight": "bold"})
+
+
+def _draw_category_icons(ax, row: int, label: str, equip_w: float) -> bool:
+    """Left of the bar: the category's main troops, then its signature equipment (smaller).
+    False = no icons (the text label is kept). equip_w = width of the equipment column (0 = none on the chart)."""
     troops = category_troops(label)
     if not troops:
         return False
+    equips = category_equips(label)
+    # troops: main troop leftmost, the group ends where the equipment column starts
     for k, uid in enumerate(troops):
-        img = _icon(uid)
-        if img is not None:
-            box = OffsetImage(img, zoom=_ICON_PX / img.shape[1])
-        else:   # no picture for this troop yet: short name instead
-            short = "".join(w[0] for w in TROOP_DATA[uid][0].split())[:3]
-            box = TextArea(short, textprops={"color": "white", "fontsize": 9, "fontweight": "bold"})
-        ab = AnnotationBbox(box, (0, row), xycoords=("axes fraction", "data"),
-                            # main troop leftmost; the group ends right next to the bar
-                            xybox=(-(len(troops) - k - 0.5) * (_ICON_PX + 4) - 6, 0), boxcoords="offset points",
-                            frameon=False, box_alignment=(0.5, 0.5), annotation_clip=False)
-        ax.add_artist(ab)
+        x = -equip_w - (len(troops) - k - 0.5) * (_ICON_PX + 4)
+        _place(ax, row, _icon_box(troop_icon_path(uid), _ICON_PX, TROOP_DATA[uid][0], 9), x)
+    # equipment: left-aligned in its own column so the columns line up across rows
+    for k, uid in enumerate(equips):
+        x = -equip_w + 2 + (k + 0.5) * (_EQUIP_PX + 3)
+        _place(ax, row, _icon_box(equip_icon_path(uid), _EQUIP_PX, EQUIPMENT_DATA[uid], 7), x)
     return True
 
 
@@ -96,10 +114,12 @@ def _build_single_chart(data: list, title: str, date_label: str) -> BytesIO:
                 edgecolor='#1e1f22', linewidth=0.5, height=0.7)
         ax.set_yticks(range(len(cats)))
         # Icons of the main troops instead of the category name (name stays if no icon is known).
-        shown = [_draw_category_icons(ax, i, c) for i, c in enumerate(cats)]
+        # the equipment column is only reserved when some row has equipment icons
+        equip_w = _EQUIP_W if any(category_equips(c) for c in cats) else 0
+        shown = [_draw_category_icons(ax, i, c, equip_w) for i, c in enumerate(cats)]
         ax.set_yticklabels(['' if has else c for has, c in zip(shown, cats)], color='white', fontsize=10)
         if any(shown):
-            ax.tick_params(axis='y', pad=4 + 3 * (_ICON_PX + 4))
+            ax.tick_params(axis='y', pad=4 + ICON_MAX * (_ICON_PX + 4) + equip_w)
         ax.set_xlabel('% of attacks', color='#b5bac1', fontsize=10)
         ax.tick_params(colors='#b5bac1', length=0)
         ax.invert_yaxis()
