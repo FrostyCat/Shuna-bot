@@ -6,145 +6,34 @@ import discord
 from discord.ext import tasks
 from sqlalchemy import or_
 
-try:
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    import matplotlib.patches as mpatches
-    from matplotlib.offsetbox import AnnotationBbox, OffsetImage, TextArea
-    HAS_MATPLOTLIB = True
-except ImportError:
-    HAS_MATPLOTLIB = False
-
 from coc_api import get_top_players
 from db import Session
 from helpers import legend_day_start
 from models import Attack, GuildConfig, Player
 from cogs.army import (categorize_ml as categorize, category_troops, category_equips, troop_icon_path,
-                       equip_icon_path, TROOP_DATA, EQUIPMENT_DATA, EQUIP_MAX, ICON_MAX)
+                       equip_icon_path, TROOP_DATA, EQUIPMENT_DATA)
+from utils.army_chart import ArmyRow, render_army_chart
 
-_ICON_PX = 30          # troop icon size in points
-_EQUIP_PX = 22         # equipment icon size in points
-_EQUIP_W = EQUIP_MAX * (_EQUIP_PX + 3) + 8     # width of the equipment column next to the axis
-_icon_cache: dict = {}
+UNCLASSIFIED = ("Unknown", "Other")
 
 
-def _img(path):
-    if path not in _icon_cache:
-        _icon_cache[path] = plt.imread(path) if path else None
-    return _icon_cache[path]
-
-
-def _short(name: str) -> str:
-    return "".join(w[0] for w in name.split())[:3]
-
-
-def _place(ax, row: int, box, x: float):
-    ax.add_artist(AnnotationBbox(box, (0, row), xycoords=("axes fraction", "data"), xybox=(x, 0),
-                                 boxcoords="offset points", frameon=False, box_alignment=(0.5, 0.5),
-                                 annotation_clip=False))
-
-
-def _icon_box(path, size: int, fallback: str, fontsize: int):
-    img = _img(path)
-    if img is not None:
-        return OffsetImage(img, zoom=size / img.shape[1])
-    # no picture yet: short name instead
-    return TextArea(_short(fallback), textprops={"color": "white", "fontsize": fontsize, "fontweight": "bold"})
-
-
-def _draw_category_icons(ax, row: int, label: str, equip_w: float) -> bool:
-    """Left of the bar: the category's main troops, then its signature equipment (smaller).
-    False = no icons (the text label is kept). equip_w = width of the equipment column (0 = none on the chart)."""
-    troops = category_troops(label)
-    if not troops:
-        return False
-    equips = category_equips(label)
-    # troops: main troop leftmost, the group ends where the equipment column starts
-    for k, uid in enumerate(troops):
-        x = -equip_w - (len(troops) - k - 0.5) * (_ICON_PX + 4)
-        _place(ax, row, _icon_box(troop_icon_path(uid), _ICON_PX, TROOP_DATA[uid][0], 9), x)
-    # equipment: left-aligned in its own column so the columns line up across rows
-    for k, uid in enumerate(equips):
-        x = -equip_w + 2 + (k + 0.5) * (_EQUIP_PX + 3)
-        _place(ax, row, _icon_box(equip_icon_path(uid), _EQUIP_PX, EQUIPMENT_DATA[uid], 7), x)
-    return True
-
-
-def _build_single_chart(data: list, title: str, date_label: str) -> BytesIO:
-    """Build a chart for one group (Top 200 or Others) and return as BytesIO."""
-    fig, ax = plt.subplots(figsize=(12, 8))
-    fig.patch.set_facecolor('#2b2d31')
-    ax.set_facecolor('#383a40')
-    ax.set_title(f'{title}\n{date_label}', color='white', fontsize=13, fontweight='bold', pad=12)
-    for spine in ('top', 'right'):
-        ax.spines[spine].set_visible(False)
-    for spine in ('bottom', 'left'):
-        ax.spines[spine].set_color('#4e5058')
-
-    # Percentages are shares of ALL attacks; unclassified ones are not drawn as a bar
-    # but still count in the denominator (their share is shown in the title).
+def _build_single_chart(data: list, name: str, date_label: str) -> BytesIO:
+    """Chart for one group (Top 200 or Others). data = [(category, attacks, avg_stars, three_star_pct)].
+    Shares are of ALL attacks; unclassified ones get no row but count in the total (shown in the subtitle)."""
     total = sum(d[1] for d in data)
-    data = [d for d in data if d[0] not in ('Unknown', 'Other')]
-    if not data:
-        ax.text(0.5, 0.5, 'No data', ha='center', va='center',
-                color='#b5bac1', transform=ax.transAxes, fontsize=13)
-        ax.set_xticks([])
-        ax.set_yticks([])
-    else:
-        data   = sorted(data, key=lambda x: x[1], reverse=True)[:15]
-        cats   = [d[0] for d in data]
-        counts = [d[1] for d in data]
-        pcts   = [c / total * 100 for c in counts]
-        stars  = [d[2] for d in data]
-        tri    = [d[3] for d in data]
-
-        # Legend attacks average ~2.2*, so fixed thresholds paint everything red.
-        # Colour relative to this chart's attack-weighted average instead.
-        mean_s = sum(s * n for s, n in zip(stars, counts)) / sum(counts)
-        band = 0.03
-        colors = [
-            '#57f287' if s >= mean_s + band else
-            '#ed4245' if s <= mean_s - band else
-            '#fee75c'
-            for s in stars
-        ]
-
-        ax.barh(range(len(cats)), pcts, color=colors,
-                edgecolor='#1e1f22', linewidth=0.5, height=0.7)
-        ax.set_yticks(range(len(cats)))
-        # Icons of the main troops instead of the category name (name stays if no icon is known).
-        # the equipment column is only reserved when some row has equipment icons
-        equip_w = _EQUIP_W if any(category_equips(c) for c in cats) else 0
-        shown = [_draw_category_icons(ax, i, c, equip_w) for i, c in enumerate(cats)]
-        ax.set_yticklabels(['' if has else c for has, c in zip(shown, cats)], color='white', fontsize=10)
-        if any(shown):
-            ax.tick_params(axis='y', pad=4 + ICON_MAX * (_ICON_PX + 4) + equip_w)
-        ax.set_xlabel('% of attacks', color='#b5bac1', fontsize=10)
-        ax.tick_params(colors='#b5bac1', length=0)
-        ax.invert_yaxis()
-        ax.set_xlim(0, max(pcts) * 1.75)
-
-        for i, (pct, n, s, t) in enumerate(zip(pcts, counts, stars, tri)):
-            ax.text(pct + 0.3, i, f'{pct:.1f}%  ({n})   avg {s:.2f}*   3* {t:.0f}%',
-                    va='center', color='#dcddde', fontsize=9)
-
-        patches = [
-            mpatches.Patch(color='#57f287', label=f'avg >= {mean_s + band:.2f}*'),
-            mpatches.Patch(color='#fee75c', label=f'avg ~ {mean_s:.2f}* (chart avg)'),
-            mpatches.Patch(color='#ed4245', label=f'avg <= {mean_s - band:.2f}*'),
-        ]
-        ax.legend(handles=patches, loc='lower right', fontsize=9,
-                  facecolor='#2b2d31', edgecolor='#4e5058',
-                  labelcolor='white', framealpha=0.8)
-
-    plt.tight_layout()
-    buf = BytesIO()
-    plt.savefig(buf, format='png', dpi=130, bbox_inches='tight',
-                facecolor=fig.get_facecolor())
-    plt.close(fig)
-    buf.seek(0)
-    return buf
+    unclassified = sum(d[1] for d in data if d[0] in UNCLASSIFIED)
+    rows = []
+    for cat, n, avg, tri in data:
+        if cat in UNCLASSIFIED:
+            continue
+        rows.append(ArmyRow(
+            label=cat, attacks=n, avg_stars=avg, three_star_pct=tri,
+            troop_icons=[(troop_icon_path(u), TROOP_DATA[u][0]) for u in category_troops(cat)],
+            equip_icons=[(equip_icon_path(u), EQUIPMENT_DATA[u]) for u in category_equips(cat)],
+        ))
+    pct = unclassified / total * 100 if total else 0
+    subtitle = f"{date_label}  ·  {total:,} attacks  ·  {pct:.0f}% unclassified"
+    return render_army_chart(f"{name} — Army Meta", subtitle, rows, total)
 
 
 MIN_ATTACKS = 300  # below this the chart is not meaningful (e.g. data collection outage)
@@ -206,7 +95,7 @@ async def _collect_stats(top200_tags: set[str], start: datetime, end: datetime):
 class StatsCog(discord.Cog):
     def __init__(self, bot: discord.Bot):
         self.bot = bot
-        # pyplot is global state: two concurrent chart builds corrupt each other.
+        # one stats post at a time (a second /stats_now would post everything twice)
         self._post_lock = asyncio.Lock()
         self.daily_stats.start()
 
@@ -214,14 +103,6 @@ class StatsCog(discord.Cog):
         self.daily_stats.cancel()
 
     async def _post_stats(self, ctx=None):
-        if not HAS_MATPLOTLIB:
-            msg = "❌ matplotlib is not installed. Run: `pip install matplotlib`"
-            if ctx:
-                await ctx.followup.send(msg)
-            else:
-                print(f"[stats] {msg}")
-            return
-
         async def _abort(msg: str):
             print(f"[stats] {msg}")
             if ctx:
@@ -249,21 +130,10 @@ class StatsCog(discord.Cog):
                          f"(minimum {MIN_ATTACKS}) — stats not posted.")
             return
 
-        def _title(name, data, n):
-            unclassified = sum(d[1] for d in data if d[0] in ('Unknown', 'Other'))
-            pct = unclassified / n * 100 if n else 0
-            return f"{name}  ({n:,} attacks, {pct:.0f}% unclassified)"
-
         print("[stats] building charts...")
         loop = asyncio.get_running_loop()
-        buf_top = await loop.run_in_executor(
-            None, _build_single_chart, top200_data,
-            _title("Top 200 Global", top200_data, n_top), date_label
-        )
-        buf_oth = await loop.run_in_executor(
-            None, _build_single_chart, other_data,
-            _title("Others", other_data, n_oth), date_label
-        )
+        buf_top = await loop.run_in_executor(None, _build_single_chart, top200_data, "Top 200 Global", date_label)
+        buf_oth = await loop.run_in_executor(None, _build_single_chart, other_data, "Others", date_label)
         print("[stats] charts built")
 
         session = Session()
