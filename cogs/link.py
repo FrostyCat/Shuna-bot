@@ -59,6 +59,33 @@ async def linked_tag_autocomplete(ctx: discord.AutocompleteContext):
     return await asyncio.to_thread(_player_tag_choices, ctx.value.lower(), True)
 
 
+def _is_admin(member) -> bool:
+    perms = getattr(member, "guild_permissions", None)
+    return bool(perms and perms.administrator)
+
+
+def _own_tag_choices(discord_id: str, current: str):
+    session = Session()
+    try:
+        query = (session.query(Player).join(DiscordUser, Player.discord_user_id == DiscordUser.id)
+                 .filter(DiscordUser.discord_id == discord_id))
+        if current:
+            like = f"%{current}%"
+            query = query.filter(or_(Player.tag.ilike(like), Player.name.ilike(like)))
+        return [discord.OptionChoice(name=f"{p.name} ({p.tag})", value=p.tag)
+                for p in query.order_by(Player.name).limit(25).all()]
+    finally:
+        session.close()
+
+
+async def unlink_tag_autocomplete(ctx: discord.AutocompleteContext):
+    """Members see only their own linked accounts; admins see every linked account."""
+    user = ctx.interaction.user
+    if _is_admin(user):
+        return await asyncio.to_thread(_player_tag_choices, ctx.value.lower(), True)
+    return await asyncio.to_thread(_own_tag_choices, str(user.id), ctx.value.lower())
+
+
 async def _notify_new_player_link(bot, guild_id: int, name: str, tag: str):
     session = Session()
     try:
@@ -199,33 +226,36 @@ class LinkCog(discord.Cog):
 
     @discord.slash_command(
         name="unlink",
-        description="Unlink a Clash of Clans account from Discord",
-        default_member_permissions=discord.Permissions(administrator=True),
+        description="Unlink a Clash of Clans account from Discord (your own; admins: anyone's)",
     )
     async def unlink(
         self,
         ctx: discord.ApplicationContext,
-        tag: discord.Option(str, "Player tag, e.g. #ABC123", autocomplete=linked_tag_autocomplete),
-        user: discord.Option(discord.Member, "Discord user"),
-        api_token: discord.Option(str, "API token from in-game settings"),
+        tag: discord.Option(str, "Player tag, e.g. #ABC123", autocomplete=unlink_tag_autocomplete),
+        user: discord.Option(discord.Member, "Whose account (admins only; defaults to you)",
+                             required=False, default=None),
     ):
+        # No API token: someone who lost the account (or never had it) could not get one.
+        # Instead: everyone may unlink accounts linked to themselves; only admins may unlink others'.
         await ctx.defer(ephemeral=True)
+
+        target = user or ctx.author
+        if target.id != ctx.author.id and not _is_admin(ctx.author):
+            await ctx.followup.send("❌ You can only unlink your own accounts.", ephemeral=True)
+            return
 
         tag = tag.upper().replace("O", "0")
         if not tag.startswith("#"):
             tag = "#" + tag
 
-        valid = await verify_player_token(tag, api_token)
-        if not valid:
-            await ctx.followup.send("❌ Invalid API token.", ephemeral=True)
-            return
-
         session = Session()
         player = await asyncio.to_thread(session.query(Player).filter_by(tag=tag).first)
 
-        if not player or not player.discord_user or player.discord_user.discord_id != str(user.id):
+        if not player or not player.discord_user or player.discord_user.discord_id != str(target.id):
             session.close()
-            await ctx.followup.send("❌ This account is not linked to the given user.", ephemeral=True)
+            msg = ("❌ This account is not linked to you." if target.id == ctx.author.id
+                   else "❌ This account is not linked to the given user.")
+            await ctx.followup.send(msg, ephemeral=True)
             return
 
         player_name = player.name
@@ -234,7 +264,7 @@ class LinkCog(discord.Cog):
         player.verified_at = None
         await asyncio.to_thread(session.commit)
         session.close()
-        await ctx.followup.send(f"✅ Unlinked **{player_name}** ({tag}) from {user.mention}.", ephemeral=True)
+        await ctx.followup.send(f"✅ Unlinked **{player_name}** ({tag}) from {target.mention}.", ephemeral=True)
 
     @discord.slash_command(
         name="force_unlink",
